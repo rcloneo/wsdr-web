@@ -525,7 +525,7 @@ class Service {
       Cmd item;
       {
         std::unique_lock l(_cm);
-        _cv.wait(l, [&] { return _stop || !_q.empty(); });
+        _cv.wait(l, [this] { return _stop.load() || !_q.empty(); });
         if (_stop && _q.empty()) return;
         item = std::move(_q.front());
         _q.pop_front();
@@ -540,10 +540,10 @@ class Service {
     int n_banks = 0;
     double fs = 0, centre = 0;
     for (;;) {
-      std::vector<BankSlot *> batch;
+      std::deque<BankSlot *> batch;
       {
         std::unique_lock l(_rm);
-        _rcv.wait_for(l, std::chrono::milliseconds(250), [&] { return _stop || !_ready.empty(); });
+        _rcv.wait_for(l, std::chrono::milliseconds(250), [this] { return _stop.load() || !_ready.empty(); });
         batch.swap(_ready);
       }
       // Process before returning slots to the free list: the stream thread may reuse them immediately.
@@ -575,7 +575,7 @@ class Service {
       if (_stop) return;
       // ~4 Hz cadence regardless of USB bank rate; interruptible on shutdown.
       std::unique_lock l(_rm);
-      _rcv.wait_for(l, std::chrono::milliseconds(250), [&] { return _stop; });
+      _rcv.wait_for(l, std::chrono::milliseconds(250), [this] { return _stop.load(); });
     }
   }
 
@@ -617,8 +617,8 @@ class Service {
 void WsSession::accept(http::request<http::string_body> &&req) {
   _ws.set_option(websocket::stream_base::timeout::suggested(beast::role_type::server));
   beast::error_code ec;
-  _ws.get_lowest_layer().socket().set_option(net::socket_base::send_buffer_size(256 * 1024), ec);
-  _ws.get_lowest_layer().socket().set_option(net::ip::tcp::no_delay(true), ec);
+  _ws.next_layer().socket().set_option(net::socket_base::send_buffer_size(256 * 1024), ec);
+  _ws.next_layer().socket().set_option(net::ip::tcp::no_delay(true), ec);
   _ws.read_message_max(16 * 1024);
   _ws.async_accept(req, [self = shared_from_this()](beast::error_code e) {
     if (e) return;
@@ -641,7 +641,7 @@ void WsSession::close() {
   if (_closed) return;
   _closed = true;
   beast::error_code ignored;
-  _ws.get_lowest_layer().socket().close(ignored);
+  _ws.next_layer().socket().close(ignored);
   _srv.on_ws_close(this);
 }
 
