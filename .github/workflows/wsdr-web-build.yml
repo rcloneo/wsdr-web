@@ -1,0 +1,92 @@
+# 将本文件放入你自己的 GitHub 仓库：
+#   .github/workflows/wsdr-web-build.yml
+# 同时把本方案提供的 webd/CMakeLists.txt、webd/wsdr-webd.cpp、web/index.html
+# 及 wsdr-webd.service 放到仓库的对应目录。
+#
+# 云端编译 snokvist/wsdr-studio 构建树内的 wsdr-webd（链接 wsdrcore），
+# 产物为 ubuntu-24.04 (glibc 2.39) 二进制，兼容 Debian 13 trixie (glibc 2.41)。
+# 默认无预编译 Release，故使用 Actions Artifact（默认保留 90 天）。
+
+name: Build wsdr-webd (wifi-sdr web management)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout deployment files
+        uses: actions/checkout@v4
+        with:
+          path: deploy
+
+      - name: Checkout wsdr-studio (pinned wifi-sdr + devourer)
+        uses: actions/checkout@v4
+        with:
+          repository: snokvist/wsdr-studio
+          ref: main
+          path: studio
+          submodules: false
+
+      - name: Init pinned submodules (not recursive)
+        run: |
+          # snokvist/wifi-sdr was renamed to snokvist/waybeam-sdr; pin the canonical URL.
+          git -C studio config submodule.external/wifi-sdr.url https://github.com/snokvist/waybeam-sdr.git
+          git -C studio submodule update --init external/wifi-sdr
+          git -C studio/external/wifi-sdr submodule update --init external/devourer
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ pkg-config libusb-1.0-0-dev \
+            libfftw3-dev libboost-dev nlohmann-json3-dev \
+            binutils-mipsel-linux-gnu xxd
+
+      - name: Inject wsdr-webd target
+        run: |
+          cp -r deploy/webd studio/webd
+          printf '\nadd_subdirectory(webd)\n' >> studio/CMakeLists.txt
+
+      - name: Configure and build wsdr-webd
+        run: |
+          cmake -S studio -B studio/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build studio/build -j"$(nproc)" --target wsdr-webd
+
+      - name: Inspect runtime dependencies
+        run: |
+          ldd --version | head -n 1
+          ldd studio/build/webd/wsdr-webd
+
+      - name: Pack artifact
+        run: |
+          set -e
+          mkdir -p dist/bin dist/web dist/license
+          cp studio/build/webd/wsdr-webd dist/bin/
+          cp deploy/web/index.html dist/web/
+          cp deploy/wsdr-webd.service dist/
+          cp studio/external/wifi-sdr/LICENSE dist/license/LICENSE-wifi-sdr.txt
+          cp studio/external/wifi-sdr/external/devourer/LICENSE dist/license/LICENSE-devourer.txt
+          cat > dist/license/NOTICE.txt <<'EOF'
+          wsdr-webd and the bundled wifi-sdr / devourer sources are GPL-2.0-only.
+          Upstream sources:
+            https://github.com/snokvist/wsdr-studio
+            https://github.com/snokvist/wifi-sdr
+            https://github.com/snokvist/devourer
+          Binary built from a pinned submodule checkout on ubuntu-24.04 (glibc 2.39).
+          EOF
+          tar -czf wsdr-webd-ubuntu24.04-x86_64.tar.gz -C dist .
+          sha256sum wsdr-webd-ubuntu24.04-x86_64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsdr-webd-ubuntu24.04-x86_64
+          path: wsdr-webd-ubuntu24.04-x86_64.tar.gz
+          retention-days: 90

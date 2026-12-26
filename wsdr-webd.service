@@ -1,0 +1,42 @@
+# /etc/systemd/system/wsdr-webd.service
+# 2 GB RAM / Debian 13 / USB 3 headless deployment, zero IQ on disk.
+# Prerequisites:
+#   /opt/wsdr-webd/bin/wsdr-webd
+#   /opt/wsdr-webd/web/index.html
+#   /etc/wsdr-webd/token  (mode 0600, >= 32 hex chars)
+#   rtw88_8822bu blacklisted + adapter replugged (see deployment guide)
+
+[Unit]
+Description=wifi-sdr authenticated web management service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/wsdr-webd
+Environment=WSDR_WEB_ROOT=/opt/wsdr-webd/web
+ExecStart=/opt/wsdr-webd/bin/wsdr-webd \
+  --bind 0.0.0.0 --port 8080 \
+  --token-file /etc/wsdr-webd/token \
+  --web /opt/wsdr-webd/web \
+  --pid 0xb812 --freq 5800e6 --rate 1
+AmbientCapabilities=CAP_SYS_NICE
+LimitRTPRIO=20
+MemoryMax=768M
+TasksMax=64
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+# Hardening (no write paths: this service never writes IQ or state files)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,314 @@
+# wifi-sdr 完整部署方案：GitHub Actions 云端编译 → 自建 Web 管理服务 → 跨设备远程管理
+
+> 适用环境：Debian 13 (trixie) x86_64 / 2 GB 内存 / RTL8812BU（0bda:b812）/ USB 3.0 直连 / 无头监听
+> 方案定位：整合前序「方案 B」——基于上游 `wsdrcore` 自建带认证的 HTTP/WebSocket 管理服务，实现在任意内网设备浏览器中**完整管理**（调谐、速率、增益、扫频、启停、频谱与瀑布），而非仅只读查看。
+> 验证状态：所有命令、API 与源码调用均依据上游 `snokvist/wsdr-studio`、`snokvist/wifi-sdr`（现重定向至 `snokvist/waybeam-sdr`）、`snokvist/devourer` 的当前源码核对；**未在 2 GB 实机完成端到端编译与运行**，部署后请按第 9 节验收。
+
+---
+
+## 1. 架构与数据流
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ GitHub Actions (ubuntu-24.04, glibc 2.39)                               │
+│   cook snokvist/wsdr-studio + pinned wifi-sdr + devourer                │
+│   add_subdirectory(webd) → 编译 wsdr-webd (链接 wsdrcore)                │
+│   Artifact: wsdr-webd / index.html / LICENSE / .service                 │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ 下载 tar.gz，宿主机零编译工具链
+                                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Debian 13 宿主机 (2 GB RAM, root, MemoryMax=768M)                        │
+│   USB 3.0 ── RTL8812BU ── wsdrcore::Receiver                            │
+│                              │ BankSink（仅 memcpy 到 4 MiB 预分配池）    │
+│                              ▼                                          │
+│                         DSP 线程（256 点 FFT, ~4 Hz）                    │
+│                              │ 仅频谱行，无 IQ 落盘                      │
+│                              ▼                                          │
+│                     wsdr-webd :8080 (Bearer + one-shot ticket)          │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ 127.0.0.1:8080（Caddy 反代 TLS :443）
+                                ▼
+                    手机 / PC / 平板浏览器（完整 Web 管理）
+```
+
+**关键取舍**：不复用 `wsdr-studiod` 的 HTTP 层。上游 `Server::listen()` 硬编码 `127.0.0.1`、`host_ok()` 仅接受本机 Host、`/ws` token 仅经 Electron IPC 传递，README 明确 "No remote access"。自建服务把鉴权边界放在 **Bearer token + 一次性 WebSocket ticket**，因此可以安全监听内网地址，同时保留上游的 DSP/射频 bring-up 能力（`wsdrcore`）。
+
+| 路径 | 远程能力 | 系统侵入 | 适用 |
+|---|---|---|---|
+| A. SSH 隧道 + `wsdr-studiod` Overview | 只读频谱/瀑布 | 无 | 临时查看 |
+| **B. 自建 `wsdr-webd`（本文）** | **完整调谐/启停/扫频/频谱** | **一个 systemd 单元 + 一个 token 文件** | **正式远程管理** |
+| C. 反向代理绕过 `wsdr-studiod` 校验 | 完整 | 低，但破坏上游安全模型 | 不推荐 |
+
+---
+
+## 2. 上游依据与版本基线
+
+| 项目 | 事实 |
+|---|---|
+| 采集核心 | `snokvist/wifi-sdr` 已重定向至 `snokvist/waybeam-sdr`；`wsdr-studio` 的 `.gitmodules` 仍指向 `https://github.com/snokvist/wifi-sdr.git`，子模块锁定了 `external/devourer` |
+| 关键 API | `wsdr::Receiver::open/start/set/stop/close/sweep/status/caps`；`BankSink = std::function<void(const uint8_t*, size_t, const BankMeta&)>`；`wsdr::request_usb3()`；`wsdr::la_i/la_q`；`Stream8822b::kBankSamples = 8192` |
+| 频谱参考 | `web/wsdr_web.cpp` 的 `wsdr_cmd()` 与 256 点 radix-2 FFT 事件 `{"ev":"spectrum","f0":..,"df":..,"db":[...]}` |
+| 流线程约束 | `receiver.h` 明确要求 BankSink 运行在 libusb 事件线程上**只做拷贝**，任何耗时操作都会触发芯片侧 deadline fault；本实现据此采用预分配 64×64 KiB 池 |
+| 编译基线 | Debian 13 提供 GCC 14.2 / CMake 3.31 / Python 3.13；云端 `ubuntu-24.04` 的 glibc 2.39 二进制可运行于 Debian 13 的 glibc 2.41 |
+| 许可 | `wifi-sdr`、`devourer` 与自建 `wsdr-webd` 均为 GPL-2.0-only，产物分发须附许可证与源码获取方式 |
+
+---
+
+## 3. 配套工程文件清单
+
+本方案在工作区提供以下可直接使用的文件：
+
+| 文件 | 用途 | 部署位置 |
+|---|---|---|
+| `webd/wsdr-webd.cpp` | 自建 Web 管理服务完整源码（认证、USB 3、频谱、命令协议） | 构建机/GitHub 仓库 `webd/wsdr-webd.cpp` |
+| `webd/CMakeLists.txt` | CMake 集成片段，链接 `wsdrcore` | `webd/CMakeLists.txt` |
+| `web/index.html` | 单文件管理台（登录、频谱、瀑布、调谐、扫频） | `web/index.html` → 宿主机 `/opt/wsdr-webd/web/` |
+| `wsdr-web-build.yml` | GitHub Actions 云端编译与打包工作流 | `.github/workflows/wsdr-web-build.yml` |
+| `wsdr-webd.service` | systemd 单元模板 | `/etc/systemd/system/wsdr-webd.service` |
+
+---
+
+## 4. 第一步：GitHub Actions 云端编译
+
+### 4.1 准备自己的 GitHub 仓库
+
+新建仓库（建议私有），放入：
+
+```text
+.github/workflows/wsdr-web-build.yml
+webd/CMakeLists.txt
+webd/wsdr-webd.cpp
+web/index.html
+wsdr-webd.service
+```
+
+工作流锁定 `ubuntu-24.04`（不使用 `ubuntu-latest`，其已切换至 26.04，glibc 可能高于 Debian 13）。核心步骤：
+
+1. 检出 `snokvist/wsdr-studio` 并初始化 pinned 子模块（`external/wifi-sdr` → `external/devourer`，**不用 `--recursive`**，避免拉取reference trees）；
+2. 将子模块 URL 显式重写为 `https://github.com/snokvist/waybeam-sdr.git` 以适配仓库改名；
+3. 安装 `cmake g++ pkg-config libusb-1.0-0-dev libfftw3-dev libboost-dev nlohmann-json3-dev binutils-mipsel-linux-gnu xxd`；
+4. 把 `webd/` 注入 `wsdr-studio` 并追加 `add_subdirectory(webd)`；
+5. `cmake --build ... --target wsdr-webd`，打包二进制、前端、`LICENSE` 与 `.service` 为 `wsdr-webd-ubuntu24.04-x86_64.tar.gz`。
+
+### 4.2 触发与下载
+
+在仓库 Actions 页手动触发 `workflow_dispatch`，或推送至 `main` 分支自动触发。下载 Artifact 并核对 glibc 与动态库：
+
+```bash
+# 本地检查产物
+tar -tzf wsdr-webd-ubuntu24.04-x86_64.tar.gz
+# 预期包含：bin/wsdr-webd, web/index.html, wsdr-webd.service, license/*
+```
+
+若需长期保存二进制，可在工作流末尾追加 `softprops/action-gh-release` 步骤上传为 Release 资产（注意 GPL 合规须同时提供源码获取方式）。
+
+---
+
+## 5. 第二步：宿主机准备（Debian 13 / 2 GB）
+
+### 5.1 运行时依赖（仅一个包）
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libusb-1.0-0 curl
+```
+
+宿主机**不需要**安装编译器、Boost、FFTW、nlohmann-json、CMake 或任何 GUI 包。
+
+### 5.2 屏蔽内核 `rtw88_8822bu`（USB 3 模式必需）
+
+RTL8812BU 冷插后先以 USB 2 枚举，内核 `rtw88_8822bu` 会抢占设备。最小可逆转义配置：
+
+```bash
+echo 'blacklist rtw88_8822bu' | sudo tee /etc/modprobe.d/zz-wsdr-webd.conf
+sudo modprobe -r rtw88_8822bu
+# 重新插拔网卡（不可省略）
+lsusb | grep 0bda:b812
+```
+
+恢复普通 Wi-Fi 功能：`sudo rm /etc/modprobe.d/zz-wsdr-webd.conf && sudo modprobe rtw88_8822bu`。
+若宿主还需要这块卡做普通 Wi-Fi，请另配一张网卡；被接管为 SDR 后它不再是 `wlan*` 接口。
+
+> `wsdr-webd` 启动时自动调用 `wsdr::request_usb3()` 完成 USB 2 → USB 3 切换并等待最多约 8 秒重新枚举（与 `wsdr-studiod` 同一机制），无需手工执行 `wsdr_usbmode`。
+> 以 root 运行服务时可省略 `tools/70-wsdr.rules`；若改为非 root 运行，需安装该 udev 规则并 `sudo udevadm control --reload`。
+
+### 5.3 2 GB 内存相关
+
+Debian 13 起 `/tmp` 默认为 tmpfs、上限为物理内存 50%（1 GB）。本方案**不写 IQ 文件、不使用 `/dev/shm`**，因此无需修改 `/tmp` 限额；`wsdr-webd.service` 已设 `PrivateTmp=true` 与 `MemoryMax=768M`。
+
+---
+
+## 6. 第三步：投递二进制与启动服务
+
+```bash
+sudo mkdir -p /opt/wsdr-webd/bin /opt/wsdr-webd/web /etc/wsdr-webd
+sudo tar -xzf wsdr-webd-ubuntu24.04-x86_64.tar.gz -C /tmp/wsdr-dist
+sudo install -m 0755 /tmp/wsdr-dist/bin/wsdr-webd /opt/wsdr-webd/bin/
+sudo install -m 0644 /tmp/wsdr-dist/web/index.html /opt/wsdr-webd/web/
+sudo install -m 0644 /tmp/wsdr-dist/wsdr-webd.service /etc/systemd/system/
+
+# 生成访问令牌（至少 32 位十六进制字符），仅 root 可读
+openssl rand -hex 32 | sudo tee /etc/wsdr-webd/token >/dev/null
+sudo chmod 0600 /etc/wsdr-webd/token
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now wsdr-webd
+journalctl -u wsdr-webd -f
+```
+
+启动日志应出现 `listening on 0.0.0.0:8080` 与 `auto open: {"type":"ack",...,"superspeed":true,...}`。
+
+**关键参数**（均在 `wsdr-webd.service` 的 `ExecStart` 中）：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--bind` / `--port` | `0.0.0.0:8080` | 建议仅监听内网地址，例如 `--bind 192.168.1.10` |
+| `--token-file` | — | 也可通过环境变量 `WSDR_WEB_TOKEN` 传入；**不要使用 `--token` 明文写在命令行**（`ps` 可见） |
+| `--pid` | `0xb812` | OEM 卡仍用 `0xb812`（别名表在 `wsdrcore` 内处理） |
+| `--freq` / `--rate` | `5800e6` / `1`（40 MS/s） | 2 GB 弱 xHCI 主机建议改 `--rate 2`（20 MS/s） |
+| `--no-usb3` | 关闭 | 仅当确认不需要 USB 3 时使用 |
+| `--allow-host` / `--allow-origin` | 空（宽松） | 启用后限制 Host 与浏览器 Origin，用于防御 DNS rebinding / 跨站 WS |
+
+---
+
+## 7. 第四步：跨设备 Web 访问与 TLS
+
+### 7.1 推荐：Caddy 反向代理 + 内网 HTTPS
+
+```bash
+sudo apt-get install -y caddy
+# /etc/caddy/Caddyfile
+# sdr.internal {
+#     reverse_proxy 127.0.0.1:8080
+# }
+```
+
+Caddy 会自动为内网域名签发私有 CA 证书（客户端需信任该 CA，或使用 `tls internal` 后分发根证书）。优势：
+
+- 浏览器在 HTTPS 下自动允许 WebSocket 升级，且避免 HTTP 内网页面被混合内容策略拦截；
+- 服务进程仍只监听 `127.0.0.1:8080`（把 `wsdr-webd.service` 的 `--bind` 改为 `127.0.0.1`），只暴露 443 端口；
+- Caddy 默认保留 `Host` 头，因此 `origin_ok()` 看到的 `Origin: https://sdr.internal` 与 `Host: sdr.internal` 同源，校验通过。
+
+若反代后 Host/Origin 不一致（例如上游另加了一层代理），在 `ExecStart` 追加 `--allow-origin https://sdr.internal`；若启用了 `--allow-host`，则填 `--allow-host sdr.internal`。
+
+防火墙仅放行必要端口：
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 443 proto tcp
+# 若不用反代而直连 8080：sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
+```
+
+管理设备打开 `https://sdr.internal`，输入 token 即可使用完整管理台（浏览器把 token 仅存于 `sessionStorage`）。
+
+### 7.2 隔离内网直连（最简）
+
+不做反代，直接 `http://<宿主机IP>:8080`，此时浏览器为非安全上下文但局域网 HTTP 仍允许 WebSocket。仅限可信隔离内网；不要把 8080 暴露到公网。
+
+---
+
+## 8. Web 管理台与命令协议
+
+### 8.1 鉴权流程
+
+1. 浏览器 `POST /api/ticket`，带 `Authorization: Bearer <token>`，取得 **60 秒有效、一次性**的 ticket；
+2. 浏览器建立 `ws(s)://<host>/ws?ticket=<ticket>`；服务端校验后立即作废该 ticket；
+3. 所有 `/api/*`（除 `/api/health`）均要求 Bearer token；token **不出现在 URL 中**，避免浏览器历史与代理日志泄露；
+4. 同时校验 `Host` 白名单（如配置）与 `Origin` 同源/白名单，阻断 DNS rebinding 与跨站 WebSocket 劫持。
+
+### 8.2 HTTP API
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/api/health` | 否 | `{"app":"wsdr-webd","protocol":1}`，仅存活探针 |
+| POST | `/api/ticket` | Bearer | 换取一次性 WS ticket |
+| POST | `/api/cmd` | Bearer | 提交控制命令 JSON，异步返回 `ack`/`error` |
+
+### 8.3 WebSocket 命令与事件
+
+下行事件：`status`（芯片/状态/计数/当前频率速率增益）、`spectrum`（`f0`、`df`、`db[256]`，约 4 Hz）、`notice`、`ack`、`error`。
+
+上行命令示例：
+
+```json
+{"cmd":"open",   "pid":45874, "freq":5800000000, "rate_sel":1, "gain_db":20, "usb3":true}
+{"cmd":"set",    "freq":5760000000, "rate_sel":2, "gain_db":25}
+{"cmd":"sweep",  "centres":[5650e6,5690e6,5730e6,5770e6], "dwell_ms":280, "gap_ms":0}
+{"cmd":"sweep",  "centres":[], "dwell_ms":280, "gap_ms":0}
+{"cmd":"close"}
+{"cmd":"status"}
+```
+
+`rate_sel` 映射为 `fs = 80 MHz >> rate_sel`：`0=80 MS/s（仅 gapped）`、`1=40`、`2=20`、`3=10`、`4=5`、`5=2.5 MS/s`。USB 3 下 `1` 为最高连续档；需要 80 MHz 宽谱时须同时设 `"allow_gapped":true`。
+
+管理台页面提供频率/档位/增益输入、Open/Set/Close、扫频起止步进与驻留时间设置，并绘制频谱与滚动瀑布，适合放在大屏或手机上做日常监测。
+
+---
+
+## 9. 资源预算与性能边界
+
+| 维度 | 数值 / 约束 |
+|---|---|
+| 宿主机内存 | 常驻约 30–60 MiB（4 MiB bank 池 + Beast/FFT）；`MemoryMax=768M` 留足 2 GB 宿主余量 |
+| 流线程开销 | 只做 `memcpy` 通知，无分配、无 FFT；符合 `receiver.h` 的 deadline 要求 |
+| 频谱推送 | 256 bin JSON 约 1.8 KB/行 × 4 Hz ≈ 7.2 KB/s/客户端；最多 8 个并发 WS 客户端，慢客户端丢弃最旧频谱行 |
+| USB 3 链路 | `--rate 1`（40 MS/s 连续）约 160–320 MB/s（取决于单/双路径 C2H）；弱 xHCI 端口建议 `--rate 2`（20 MS/s，约 80–160 MB/s） |
+| 磁盘 I/O | **零 IQ 落盘**；仅 systemd journald 少量启动/错误日志 |
+| CPU | FFT 每 250 ms 处理约 4 个 bank 的 256 点抽样，负载可忽略；主要开销在 libusb 与内核 xHCI |
+| 频段与能力 | 仅接收 2.4/5 GHz；不解码 DJI/Walksnail 加密数字图传；本服务无发射与录制实现 |
+
+---
+
+## 10. 验收清单与故障排查
+
+### 10.1 验收清单
+
+```bash
+TOKEN=$(sudo cat /etc/wsdr-webd/token)
+
+# 1. 存活探针（无需 token）
+curl -s http://127.0.0.1:8080/api/health
+
+# 2. 设备状态：确认 state=Streaming、superspeed=true、drops/restarts/stale 为 0 或稳定
+curl -s -H "Authorization: Bearer $TOKEN" -X POST http://127.0.0.1:8080/api/cmd \
+  -d '{"cmd":"status"}'
+
+# 3. 鉴权负向测试：无 token 必须返回 403
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/api/ticket
+
+# 4. 远程浏览器访问 https://sdr.internal，输入 token 后频谱与瀑布持续刷新
+
+# 5. 零落盘验证：运行 10 分钟后确认无大文件产生
+find /opt/wsdr-webd /var/lib/wsdr-webd -type f -size +1M 2>/dev/null
+```
+
+持续运行 30 分钟后再次查看 `status`：若 `banks` 持续增长、`restarts`/`drops`/`stale`/`rxdma_stalls` 无明显上升，即链路稳定。
+
+### 10.2 常见故障
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| `open` 报 `permission` | `rtw88_8822bu` 仍占用设备，或权限不足 | 检查黑名单是否生效并重插网卡；非 root 运行时安装 `tools/70-wsdr.rules` |
+| `superspeed=false` | 端口/线缆无 USB 3 线路，或 xHCI 端口质量差 | 换主板后置 USB 3 口、换短线；同机不同端口实测差异显著 |
+| `state=Error` / `restarts` 递增 | RX-DMA stall 或 USB 传输丢 bank | 换 xHCI 端口；降为 `--rate 2`（20 MS/s） |
+| WS 连接 403 | ticket 过期（60 s）或已被消费 | 刷新页面重新登录取票；勿手工复用 ticket |
+| 反代后 Host/Origin 403 | Caddy/nginx 改写了 Host 或跨域名访问 | 追加 `--allow-host` / `--allow-origin`，或保持 Host 原值转发 |
+| 2.4 GHz 邻近链路丢包 | USB 3.0 高速传输辐射抬升 2.4 GHz 底噪（实测可达约 20 dB） | 优先监测 5.8 GHz；屏蔽短线、远离 2.4 GHz 天线 ≥0.5 m；必要时改用 USB 2 + 5 MS/s |
+| 页面无频谱但 `banks` 增长 | 浏览器未连上 WS 或选了 gapped 档位 | 检查 ticket 与连接状态；gapped 档位需 `allow_gapped` |
+
+---
+
+## 11. 安全与合规边界
+
+1. **网络暴露**：服务提供完整射频控制能力，必须置于可信内网；`--bind` 限定内网地址，防火墙只放行管理网段；**禁止直接暴露到公网**。建议启用 Caddy HTTPS 与 `--allow-host` / `--allow-origin`。
+2. **凭据管理**：token 存于 `/etc/wsdr-webd/token`（0600），不写入命令行、URL、前端源码或日志；定期 `openssl rand -hex 32` 轮换并重启服务。
+3. **被动接收边界**：`wsdr-webd` 仅接收，不发射、不关联 AP、不发送 802.11 帧；频谱行不含 Wi-Fi 载荷、SSID 或 MAC（与 `wsdr-studiod` 的 `/ws/view` 同级别）。仍应仅监测自有设备或依法可监测的信号，不得解析或传播他人通信内容。
+4. **GPL-2.0 合规**：二进制对外分发须随附 `LICENSE-wifi-sdr.txt`、`LICENSE-devourer.txt`、`NOTICE.txt` 及对应源码获取方式；个人在自有宿主机部署不受影响。
+
+---
+
+## 12. 后续扩展
+
+- **IQ 录制**：当前服务刻意不落盘；如需录制，可在 `Service` 中接入 `wsdrcore` 的 `Recorder`（SigMF / pk48），按 40 MS/s 双通道 320 MB/s（pk48 约 113 MB/s）单独规划磁盘与环形缓冲，并增加磁盘容量鉴权。
+- **Wi-Fi / ELRS 元信息**：如需帧级观测或 ELRS 链路显示，可复用 `wsdr-studio` 的 `studio_core`（`wifi.cpp` / `elrs.cpp`），但须重新评估隐私与合规边界。
+- **多机集中调度**：若采集节点超过一台，可评估官方 `wsdr-node` + Hub Fleet（TCP/UDP 8090，X25519 配对）；其管理端是 Hub 桌面应用，如需统一 Web 管理仍需在本服务上扩展节点聚合层。
