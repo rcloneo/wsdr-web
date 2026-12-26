@@ -71,15 +71,21 @@ jobs:
           cp studio/build/webd/wsdr-webd dist/bin/
           cp deploy/web/index.html dist/web/
           cp deploy/wsdr-webd.service dist/
-          cp studio/external/wifi-sdr/LICENSE dist/license/LICENSE-wifi-sdr.txt
-          cp studio/external/wifi-sdr/external/devourer/LICENSE dist/license/LICENSE-devourer.txt
-          cat > dist/license/NOTICE.txt <<'EOF'
+          # Pinned wifi-sdr commit predates its LICENSE file; fall back to the canonical GPL-2.0 text.
+          SDR_LIC=studio/external/wifi-sdr/LICENSE
+          DEV_LIC=studio/external/wifi-sdr/external/devourer/LICENSE
+          [ -f "$SDR_LIC" ] || curl -fsSL https://raw.githubusercontent.com/snokvist/waybeam-sdr/main/LICENSE -o "$SDR_LIC"
+          [ -f "$DEV_LIC" ] || curl -fsSL https://raw.githubusercontent.com/snokvist/devourer/master/LICENSE -o "$DEV_LIC"
+          cp "$SDR_LIC" dist/license/LICENSE-wifi-sdr.txt
+          cp "$DEV_LIC" dist/license/LICENSE-devourer.txt
+          cat > dist/license/NOTICE.txt <<EOF
           wsdr-webd and the bundled wifi-sdr / devourer sources are GPL-2.0-only.
-          Upstream sources:
-            https://github.com/snokvist/wsdr-studio
-            https://github.com/snokvist/wifi-sdr
-            https://github.com/snokvist/devourer
-          Binary built from a pinned submodule checkout on ubuntu-24.04 (glibc 2.39).
+          Upstream sources and exact pinned commits:
+            https://github.com/snokvist/wsdr-studio @ $(git -C studio rev-parse HEAD)
+            https://github.com/snokvist/wifi-sdr @ $(git -C studio/external/wifi-sdr rev-parse HEAD)
+            https://github.com/snokvist/devourer @ $(git -C studio/external/wifi-sdr/external/devourer rev-parse HEAD)
+          Binary built on ubuntu-24.04 (glibc 2.39); source of this build tree is
+          available at https://github.com/rcloneo/wsdr-web .
           EOF
           tar -czf wsdr-webd-ubuntu24.04-x86_64.tar.gz -C dist .
           sha256sum wsdr-webd-ubuntu24.04-x86_64.tar.gz
