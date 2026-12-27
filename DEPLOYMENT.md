@@ -418,6 +418,8 @@ done
 - 若怀疑 xHCI 中断延迟或 CPU 降频/深 C 状态有贡献，可做一次有明确判据的 A/B（不改变长期配置）：固定 `performance` 调频策略，并以 `chrt -f 20` 前台启动服务 30 s 后测 40 MS/s 的 `ship_max_us` 与 `drops`/`stale` 增量。
 - **实测结果（R2WP）**：全部 4 个线程提至 `FF/20` 后约 29 s 内 `Δbanks=141565`、`Δdrops=38669 (21.5%)`、`Δstale=21547 (15.2%)`、`Δrestarts=5`、`ship_max_us=285→291 µs`，与 `FF/10` 基线（18.4–27.7%、287–291 µs）无实质差异。**CPU 实时优先级已排除**；再叠加 `performance` 调频后亦未改变 `ship_max_us` 量级，最终确认是 USB 3/xHCI 吞吐上限，无需再调优先级。注意该机 `xhci_hcd` 为单 MSI 向量（`0000:00:14.0`），全部 USB 3 中断集中在 CPU0，`intel_idle.max_cstate=9`；若需彻底排除深 C 状态才考虑 `intel_idle.max_cstate=1` 重启验证，但预期不改变结论。
 
+**带宽交叉验证（同一 xHCI 上的 USB 存储 `dd`）**：40 MS/s 连续流需要 `40e6 × 8 B = 320 MB/s` 的持续 bulk-IN（含每 bank 5×24 B 描述符开销约 0.18%）；20 MS/s 仅需 160 MB/s。实测同机 USB 存储 `dd if=/dev/sdb3 of=/dev/null bs=1M iflag=direct` 顺序读上限 **273 MB/s**（`conv=fdatasync` 写 165–205 MB/s），而 RTL8812BU C2H 有效吞吐 `65536 B / 290 µs ≈ 226 MB/s`。两者均低于 320 MB/s、且均高于 160 MB/s，与 `ship_max_us` 判据完全吻合，进一步确认瓶颈在控制器级 bulk-IN 带宽而非某个设备或软件栈。核对设备是否同控制器可用 `lsblk -d -o NAME,TRAN,MODEL /dev/sdb` 与 `lsusb -t`。
+
 ---
 
 ---
