@@ -380,6 +380,12 @@ done
 
 健康标准：10 s 内 `Δbanks ≈ 48800`，`Δdrops / (Δbanks + Δdrops) < 0.1%`，`Δstale / Δbanks < 0.1%`，`Δrestarts = 0`。
 
+**`ship_max_us` 的决定性判据**：`ship_max_us` 是本次 run 中最慢 bank 的 C2H 投送耗时，上游以 `kShipUsb3Us = 180 µs` 作为 USB 3 引擎上限（`skip_late_us = 204.8 - 4 - 180 ≈ 20.8 µs` 据此计算）。40 MS/s 的 bank 周期仅 204.8 µs：
+
+- `ship_max_us ≤ 180 µs`：链路达到引擎上限，`drops`/`stale` 应接近 0；若仍有大量丢弃，优先查实际 posted depth 与调度延迟。
+- `180 < ship_max_us ≤ 204.8 µs`：芯片跳过阈值校准偏乐观，会出现少量 stale，可通过提高 `usbfs` 预算、降低主机负载改善。
+- `ship_max_us > 204.8 µs` 且 `drops`/`stale` 稳定按百分比增长：单个 bank 的投送已超过一个完整 bank 周期，属于宿主 xHCI / USB 3 链路的**硬吞吐瓶颈**；`restarts=0`、`rxdma_stalls=0`、`last_fault=""` 同时成立时，说明并非瞬时故障，而是持续过载。此时应先做 20 MS/s A/B 验证（bank 周期 409.6 µs），再决定是否换端口/控制器，或将该档位作为连续监测上限。
+
 若增量仍高，按下列顺序定位（不要直接降速了事）：
 
 1. **核对实际 posted URB 深度**：`status.depth` 显示的是**请求值**，不是实际提交数。若 `usbcore.usbfs_memory_mb=16` 且同机还有其他 USB 设备，`InOrderReader` 可能因 `NO_MEM` 退至最少 64 URB（仅 ~2.6 ms 缓冲，必然大量丢 bank）。执行 `echo 64 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb` 并在内核 cmdline 固化 `usbcore.usbfs_memory_mb=64`；临时加 `--upstream-log` 可看到 `receiver: usbfs memory ran short`。
