@@ -44,6 +44,7 @@
 #include <thread>
 #include <vector>
 
+#include <libusb-1.0/libusb.h>
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/websocket.hpp>
@@ -144,6 +145,54 @@ struct Options {
   bool usb3 = true;
   bool auto_open = true;
 };
+
+// Enumerate Realtek adapters (including OEM aliases) with their bus/port path and link speed.
+// Mirrors wsdr-studio's DeviceInfo scan so request_usb3() gets the concrete bus/port it requires.
+struct UsbDevInfo {
+  int bus = -1;
+  std::string port;
+  int speed = 0;  // LIBUSB_SPEED_*
+  int devnum = 0;
+};
+
+std::string usb_port_path(libusb_device *d) {
+  uint8_t p[8];
+  const int n = libusb_get_port_numbers(d, p, sizeof p);
+  std::string s;
+  for (int i = 0; i < n; i++) {
+    if (i) s += '.';
+    s += std::to_string(p[i]);
+  }
+  return s;
+}
+
+std::string usb_dev_key(const UsbDevInfo &d) {
+  return std::to_string(d.bus) + "-" + d.port + "#" + std::to_string(d.devnum);
+}
+
+std::vector<UsbDevInfo> scan_usb(uint16_t pid) {
+  std::vector<UsbDevInfo> out;
+  libusb_context *ctx = nullptr;
+  if (libusb_init(&ctx) != 0) return out;
+  libusb_device **list = nullptr;
+  const ssize_t n = libusb_get_device_list(ctx, &list);
+  if (n > 0) {
+    for (ssize_t i = 0; i < n; i++) {
+      libusb_device_descriptor dd{};
+      if (libusb_get_device_descriptor(list[i], &dd) != 0) continue;
+      if (wsdr::realtek_pid(dd.idVendor, dd.idProduct) != pid) continue;
+      UsbDevInfo d;
+      d.bus = libusb_get_bus_number(list[i]);
+      d.port = usb_port_path(list[i]);
+      d.speed = libusb_get_device_speed(list[i]);
+      d.devnum = libusb_get_device_address(list[i]);
+      out.push_back(std::move(d));
+    }
+  }
+  libusb_free_device_list(list, 1);
+  libusb_exit(ctx);
+  return out;
+}
 
 struct BankSlot {
   std::array<uint8_t, kBankBytes> data{};
@@ -397,29 +446,72 @@ class Service {
     return j;
   }
 
-  // Ensure an 8812BU enumerates at USB 3 before Receiver::open. Mirrors Engine::open_adapter().
-  bool ensure_usb3(uint16_t pid, int bus, const std::string &port, bool usb3, std::string &err) {
+  // Resolve the concrete (bus, port), switch an 8812BU from USB 2 to USB 3, and wait for
+  // SuperSpeed re-enumeration (bus/port can change on xHCI). Mirrors Engine::open_adapter().
+  bool ensure_usb3(uint16_t pid, int &bus, std::string &port, bool usb3, std::string &err) {
     if (!usb3 || pid != wsdr::kPid8812bu) return true;
+
+    // request_usb3() matches an exact bus and port path, so resolve them first.
+    std::vector<UsbDevInfo> devs;
+    const UsbDevInfo *found = nullptr;
+    for (int attempt = 0; attempt < 12 && !found; attempt++) {
+      devs = scan_usb(pid);
+      for (const auto &d : devs)
+        if ((bus < 0 || d.bus == bus) && (port.empty() || d.port == port)) {
+          found = &d;
+          break;
+        }
+      if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    if (!found) {
+      err = "adapter not found";
+      return false;
+    }
+    bus = found->bus;
+    port = found->port;
+    if (found->speed >= LIBUSB_SPEED_SUPER) return true;
+
+    std::set<std::string> before;
+    for (const auto &d : devs) before.insert(usb_dev_key(d));
+
     std::string detail;
     const auto sw = wsdr::request_usb3(pid, bus, port, &detail);
-    if (sw == wsdr::Usb3Switch::Requested) {
-      emit(json{{"type", "notice"}, {"text", "Switching the 8812BU to USB 3; waiting for re-enumeration"}}.dump());
-      std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-      return true;
-    }
     if (sw == wsdr::Usb3Switch::Failed) {
       err = esc(detail);
       return false;
     }
-    return true;  // NotNeeded / Unsupported / AlreadyTried: proceed and let caps() report superspeed
+    if (sw != wsdr::Usb3Switch::Requested) return true;  // NotNeeded / Unsupported / AlreadyTried
+
+    emit(json{{"type", "notice"}, {"text", "Switching the 8812BU to USB 3; waiting for re-enumeration"}}.dump());
+    for (int i = 0; i < 40; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      const auto now = scan_usb(pid);
+      bool usb2_same = false;
+      for (const auto &d : now) {
+        const std::string key = usb_dev_key(d);
+        if (before.count(key)) continue;
+        if (d.speed >= LIBUSB_SPEED_SUPER) {
+          bus = d.bus;
+          port = d.port;
+          return true;
+        }
+        if (d.bus == bus && d.port == port) usb2_same = true;
+      }
+      if (usb2_same) {
+        emit(json{{"type", "notice"}, {"text", "The 8812BU stayed at USB 2: this port or cable may not carry USB 3"}}.dump());
+        return true;
+      }
+    }
+    err = "the 8812BU did not come back after the USB 3 switch; replug it";
+    return false;
   }
 
   json do_open(const json &c) {
     const uint16_t pid = c.value("pid", static_cast<int>(_o.pid));
     if (pid != wsdr::kPid8812bu && !wsdr::jaguar3_pid(pid) && !wsdr::mt_pid(pid))
       return {{"type", "error"}, {"kind", "bad_request"}, {"msg", "unsupported pid"}};
-    const int bus = c.value("bus", -1);
-    const std::string port = c.value("port", std::string());
+    int bus = c.value("bus", -1);
+    std::string port = c.value("port", std::string());
     const bool usb3 = c.value("usb3", _o.usb3);
 
     _rx->stop();
