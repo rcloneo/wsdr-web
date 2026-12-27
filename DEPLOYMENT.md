@@ -412,6 +412,13 @@ done
 
 若业务必须 40 MS/s，需更换 xHCI 控制器或宿主机：优先 Intel/现代 xHCI 的 PCIe USB 3 控制器，避免使用 USB 3 Hub、前置面板或低端 ASMedia/VIA 控制器；新平台验收以连续 30 s `ship_max_us ≤ 180 µs`、`drops`/`stale`/`restarts` 为零为准，通过后再改回 `--rate 1`。
 
+**关于 CPU 优先级调整的边界**：上游 `raise_worker_priority()` 在 `Receiver::worker()` 中将 libusb 事件循环线程设为 `SCHED_FIFO 10`（且「只升不降」：若进程已由 `chrt -f N` 启动且 `N ≥ 10`，则保留不降级）。因此：
+
+- 仅调 `Nice=` 或提高 `LimitRTPRIO` **不会**提升流线程优先级——`nice` 对 RT 线程无效，而上游硬编码 10；`Nice=-10` 只作用于主/DSP/HTTP 线程。
+- 若怀疑 xHCI 中断延迟或 CPU 降频/深 C 状态有贡献，可做一次有明确判据的 A/B（不改变长期配置）：固定 `performance` 调频策略，并以 `chrt -f 20` 前台启动服务 30 s 后测 40 MS/s 的 `ship_max_us` 与 `drops`/`stale` 增量。若 `ship_max_us` 降至 ≤180 µs 且增量归零，才值得将 `chrt -f 20` 固化进 unit；若仍约 288–291 µs，则确认是 USB 3/xHCI 吞吐上限，无需再调优先级。
+
+---
+
 ---
 
 ## 11. 安全与合规边界
