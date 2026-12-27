@@ -5,7 +5,8 @@
 #   /opt/wsdr-webd/web/index.html
 #   /etc/wsdr-webd/token  (mode 0600, >= 32 hex chars)
 #   rtw88_8822bu blacklisted + adapter replugged (see deployment guide)
-# --rate 3 = 10 MS/s (stable default for 2 GB / weak xHCI); --rate 2 = 20 MS/s, --rate 1 = 40 MS/s
+# --rate 1 = 40 MS/s continuous (--depth 512 = 8 MiB posted URBs, upstream measured 0.003-0.14% drops at 40 MS/s)
+# Lower to --rate 2 (20 MS/s) or --rate 3 (10 MS/s) only if the host cannot sustain 40 MS/s.
 # Upstream per-bank stderr diagnostics are suppressed by default; add --upstream-log to debug USB issues.
 
 [Unit]
@@ -22,8 +23,10 @@ ExecStart=/opt/wsdr-webd/bin/wsdr-webd \
   --bind 0.0.0.0 --port 8080 \
   --token-file /etc/wsdr-webd/token \
   --web /opt/wsdr-webd/web \
-  --pid 0xb812 --freq 5800e6 --rate 3
+  --pid 0xb812 --freq 5800e6 --rate 1 --depth 512
+CapabilityBoundingSet=CAP_SYS_NICE
 AmbientCapabilities=CAP_SYS_NICE
+Nice=-10
 LogRateLimitIntervalSec=10s
 LogRateLimitBurst=30
 LimitRTPRIO=20

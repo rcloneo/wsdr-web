@@ -166,7 +166,8 @@ journalctl -u wsdr-webd -f
 | `--bind` / `--port` | `0.0.0.0:8080` | 建议仅监听内网地址，例如 `--bind 192.168.1.10` |
 | `--token-file` | — | 也可通过环境变量 `WSDR_WEB_TOKEN` 传入；**不要使用 `--token` 明文写在命令行**（`ps` 可见） |
 | `--pid` | `0xb812` | OEM 卡仍用 `0xb812`（别名表在 `wsdrcore` 内处理） |
-| `--freq` / `--rate` | `5800e6` / `3`（10 MS/s，见 `wsdr-webd.service`） | 2 GB 弱 xHCI 主机的稳定默认；端口质量好可试 `--rate 2`（20 MS/s），强后置口可 `--rate 1`（40 MS/s） |
+| `--freq` / `--rate` | `5800e6` / `1`（40 MS/s 连续） | `fs = 80 MHz >> rate_sel`；`0`=80 MS/s gapped、`1`=40 MS/s、`2`=20 MS/s、`3`=10 MS/s、`4`=5 MS/s、`5`=2.5 MS/s |
+| `--depth` | `512` | 排队中的 bulk-IN URB 数（每个约 16 KiB）；512 = 8 MiB，处于内核默认 16 MiB `usbfs_memory_mb` 预算内；40 MS/s 下上游实测默认 256 丢 2.0–2.7%，512 降至 0.003–0.14%；0 表示交由上游自动选择，最大 1024 |
 | `--no-usb3` | 关闭 | 仅当确认不需要 USB 3 时使用 |
 | `--upstream-log` | 关闭 | 恢复上游 `stream:` / `devourer [I]` 逐 bank 诊断输出，仅用于排障；默认静默以防 journald 刷屏 |
 | `--allow-host` / `--allow-origin` | 空（宽松） | 启用后限制 Host 与浏览器 Origin，用于防御 DNS rebinding / 跨站 WS |
@@ -270,7 +271,7 @@ TOKEN=$(sudo cat /etc/wsdr-webd/token)
 # 1. 存活探针（无需 token）
 curl -s http://127.0.0.1:8080/api/health
 
-# 2. 设备状态：确认 state=Streaming、superspeed=true、drops/restarts/stale 为 0 或稳定
+# 2. 设备状态：确认 state=Streaming、superspeed=true、fs=40000000.0、depth=512、drops/restarts/stale 为 0 或稳定
 curl -s -H "Authorization: Bearer $TOKEN" -X POST http://127.0.0.1:8080/api/cmd \
   -d '{"cmd":"status"}'
 
@@ -294,7 +295,7 @@ find /opt/wsdr-webd /var/lib/wsdr-webd -type f -size +1M 2>/dev/null
 | `superspeed=false` | 端口/线缆无 USB 3 线路，或 xHCI 端口质量差 | 换主板后置 USB 3 口、换短线；同机不同端口实测差异显著 |
 | `status=11/SEGV` 反复重启、Web 频繁断开 | 旧版 `on_bank()` 在槽位池与 `_ready` 同时为空时对空 deque 调用 `front()`；40 MS/s 下 DSP 每 250 ms 才归还槽位，约 13 ms 即耗尽 64 槽 | 升级至包含槽位池修复的构建（128 槽 + DSP 即时回收 + 空池直接丢 bank）；并按下列速率阶梯降速 |
 | `journalctl` 被 `stream: bank ... dropped` / `stray bank ...` 刷屏 | 上游 `stream88xx.cpp` 在链路丢 bank 时直接 `fprintf(stderr, ...)`，不受 `Logger::set_level()` 控制；每条坏 bank 都输出 | 升级至带 `--upstream-log` 开关的构建：默认将 fd 2 导向 `/dev/null`、自身日志保留在 `g_diag`，并设 `LogRateLimitIntervalSec=10s` / `LogRateLimitBurst=30`；排障时加 `--upstream-log` 临时恢复 |
-| `stream: ... skipped by the chip` / `stray bank ... part 3` / `framing: the trailer after 3 of 4 data parts` | USB 3 链路或主机 xHCI 端口投送不及时（芯片 RX-DMA 来不及启动 bank、bulk 包边界错位）；若 20 MS/s 仍每秒数百次丢弃，属端口/线缆/主机实时性瓶颈 | 按 `--rate 1`（40 MS/s）→ `--rate 2`（20 MS/s）→ `--rate 3`（10 MS/s）→ `--rate 4`（5 MS/s）逐级降速验证；换主板后置 USB 3 口与短屏蔽线，不经过 Hub/前置面板/转接头；核对 `chrt -fp $(pidof wsdr-webd)` 是否为 `SCHED_FIFO prio 10`、`cat /sys/module/usbcore/parameters/usbfs_memory_mb` 是否 ≥ 64、`lsusb -t` 是否为 `5000M` |
+| `stream: ... skipped by the chip` / `stray bank ... part 3` / `framing: the trailer after 3 of 4 data parts` | USB 3 链路或主机 xHCI 端口投送不及时（芯片 RX-DMA 来不及启动 bank、bulk 包边界错位）；若 20 MS/s 仍每秒数百次丢弃，属端口/线缆/主机实时性瓶颈 | 按 `--rate 1`（40 MS/s）→ `--rate 2`（20 MS/s）→ `--rate 3`（10 MS/s）→ `--rate 4`（5 MS/s）逐级降速验证；换主板后置 USB 3 口与短屏蔽线，不经过 Hub/前置面板/转接头；核对线程级 `ps -eLo pid,tid,cls,rtprio,comm | grep wsdr-webd` 是否有 `FF/10` 的流线程、`cat /sys/module/usbcore/parameters/usbfs_memory_mb` 是否 ≥ 64、`lsusb -t` 是否为 `5000M` |
 | `state=Error` / `restarts` 递增 | RX-DMA stall 或 USB 传输丢 bank | 换 xHCI 端口；按上条降速，并用 `curl .../api/cmd -d '{"cmd":"status"}'` 观察 `drops`/`stale`/`rxdma_stalls` 是否停止增长 |
 | WS 连接 403 | ticket 过期（60 s）或已被消费 | 刷新页面重新登录取票；勿手工复用 ticket |
 | 反代后 Host/Origin 403 | Caddy/nginx 改写了 Host 或跨域名访问 | 追加 `--allow-host` / `--allow-origin`，或保持 Host 原值转发 |
@@ -314,17 +315,44 @@ TOKEN=$(sudo cat /etc/wsdr-webd/token)
 watch -n 2 "curl -s -H 'Authorization: Bearer $TOKEN' -X POST \
   http://127.0.0.1:8080/api/cmd -d '{\"cmd\":\"status\"}'"
 
-# 3. 核对实时调度优先级、usbfs 预算与 USB 3 链路速率
-chrt -fp $(pidof wsdr-webd)        # 期望 SCHED_FIFO priority 10
-cat /sys/module/usbcore/parameters/usbfs_memory_mb   # 期望 >= 64
-lsusb -t | grep -i '5000M'         # 期望 SuperSpeed 直连根 xHCI
+# 3. 核对流线程实时调度优先级（注意：主线程为 SCHED_OTHER 属正常，
+#    上游 raise_worker_priority() 只在 libusb 流线程内部调用 SCHED_FIFO 10）
+ps -eLo pid,tid,cls,rtprio,ni,comm | grep -i wsdr-webd  # 期望有一个线程 cls=FF、rtprio=10
+systemctl show wsdr-webd -p AmbientCapabilities -p CapabilityBoundingSet -p LimitRTPRIO
+cat /sys/module/usbcore/parameters/usbfs_memory_mb      # 默认 16；升到 20/40 MS/s 建议 >= 64
+lsusb -t | grep -i '5000M'          # 期望 SuperSpeed 直连根 xHCI，不经 Hub
 
 # 4. 若上游日志仍过多，可临时按速率限制 journald（systemd 单元已默认配置）
 # LogRateLimitIntervalSec=10s / LogRateLimitBurst=30
 ```
 
-- **日志刷屏已被抑制 ≠ 链路已恢复**：`drops`/`restarts` 计数仍会从 `status` 暴露。若 10 MS/s 下仍持续增长，按 10.2 节更换后置 USB 3 口、短屏蔽线并核对实时权限（`AmbientCapabilities=CAP_SYS_NICE`、`LimitRTPRIO=20`）。
-- **Web 前端控制**：即使降速，浏览器仍可在「速率档位」中临时选择 20/40 MS/s 做对比测试；刷新页面后服务默认 `--rate` 会重新生效。
+- **日志刷屏已被抑制 ≠ 链路已恢复**：`drops`/`restarts` 计数仍会从 `status` 暴露。若 10 MS/s 下仍持续增长，按 10.2 节更换后置 USB 3 口、短屏蔽线并核对流线程实时权限。
+- **Web 前端控制**：浏览器可在「速率档位」中临时选择 20/40 MS/s 做对比测试；刷新页面后服务默认 `--rate` 会重新生效。
+
+### 10.4 40 MS/s 连续流的三个必要条件
+
+40 MS/s 双路径约 319 MB/s，bank 间隔约 0.2 ms，是 RTL8812BU 最严苛的连续档位。上游 `FINDINGS` 与 `receiver.cpp` 给出的三个必要条件必须同时满足：
+
+| 条件 | 配置 / 判据 | 依据 |
+|---|---|---|
+| **posted URB 深度** | `--depth 512`（8 MiB；可升至 768/1024） | 每 URB 约 16 KiB，512 个约 20 ms 容错；上游实测 40 MS/s 下 256 丢 2.0–2.7%，512 仅 0.003–0.14%；默认 256 不足 |
+| **内核 usbfs 预算** | `usbcore.usbfs_memory_mb >= 64`（默认 16 MiB） | 512 URB = 8 MiB 虽在 16 MiB 内，但 768/1024 及同机其他 USB 设备会挤占；预算不足时 `receiver: usbfs memory ran short` 并退回最少 64 URB |
+| **流线程实时优先级** | `SCHED_FIFO 10` 或 `nice -10` | 上游实测满 CPU 负载下普通优先级单次被抢占可达 24 ms，直接触发芯片侧 deadline 丢 bank；服务已配 `CapabilityBoundingSet`/`AmbientCapabilities=CAP_SYS_NICE`、`LimitRTPRIO=20`、`Nice=-10` |
+
+```bash
+# 临时提高 usbfs 预算并验证（永久：内核 cmdline 加 usbcore.usbfs_memory_mb=64）
+echo 64 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb
+
+# 重启后核对 40 MS/s 与 depth 生效
+TOKEN=$(sudo cat /etc/wsdr-webd/token)
+curl -s -H "Authorization: Bearer $TOKEN" -X POST http://127.0.0.1:8080/api/cmd -d '{"cmd":"status"}'
+# 期望：rate_sel=1, fs=40000000.0, depth=512, superspeed=true, restarts=0, rxdma_stalls=0
+
+# 确认流线程已获得实时优先级
+ps -eLo pid,tid,cls,rtprio,ni,comm | grep -i wsdr-webd
+```
+
+若三项均满足而 `drops` 仍持续增长，则瓶颈在主机 xHCI 端口或 CPU：换主板后置 USB 3 口与短屏蔽线，并排查同机 USB 3 设备争用；40 MS/s 连续流场景下不建议再叠加扫频（`sweeping=true` 每次换频带来约 21 ms 中断）。
 
 ---
 

@@ -152,6 +152,7 @@ struct Options {
   uint16_t pid = wsdr::kPid8812bu;
   double freq = 5800e6;
   int rate_sel = 1;
+  int depth = 512;       // posted bulk-IN URBs (~16 KiB each); 512 = 8 MiB, fits in 16 MiB usbfs budget
   bool usb3 = true;
   bool auto_open = true;
   bool upstream_log = false;
@@ -451,6 +452,7 @@ class Service {
     j["rxdma_stalls"] = s.rxdma_stalls;
     j["freq"] = r.freq;
     j["rate_sel"] = r.rate_sel;
+    j["depth"] = r.depth;
     j["fs"] = wsdr::Receiver::rate_of(r.rate_sel);
     j["gain_db"] = r.gain_db;
     j["agc"] = r.agc;
@@ -543,10 +545,13 @@ class Service {
     s.gain_db = c.value("gain_db", 20.0);
     s.agc = c.value("agc", false);
     s.allow_gapped = c.value("allow_gapped", false);
+    s.depth = c.value("depth", _o.depth);
     if (s.freq < 2.3e9 || s.freq > 6.2e9)
       return {{"type", "error"}, {"kind", "bad_request"}, {"msg", "freq must be 2.3e9..6.2e9"}};
     if (s.rate_sel < 0 || s.rate_sel > 5)
       return {{"type", "error"}, {"kind", "bad_request"}, {"msg", "rate_sel must be 0..5"}};
+    if (s.depth < 0 || s.depth > 1024)
+      return {{"type", "error"}, {"kind", "bad_request"}, {"msg", "depth must be 0..1024"}};
 
     // Retry briefly after a USB 3 switch (device re-enumerates and udev sets permissions).
     bool opened = false;
@@ -584,8 +589,9 @@ class Service {
     if (c.contains("gain_db")) s.gain_db = c["gain_db"].get<double>();
     if (c.contains("agc")) s.agc = c["agc"].get<bool>();
     if (c.contains("allow_gapped")) s.allow_gapped = c["allow_gapped"].get<bool>();
-    if (s.freq < 2.3e9 || s.freq > 6.2e9 || s.rate_sel < 0 || s.rate_sel > 5)
-      return {{"type", "error"}, {"kind", "bad_request"}, {"msg", "freq or rate_sel out of range"}};
+    if (c.contains("depth")) s.depth = c["depth"].get<int>();
+    if (s.freq < 2.3e9 || s.freq > 6.2e9 || s.rate_sel < 0 || s.rate_sel > 5 || s.depth < 0 || s.depth > 1024)
+      return {{"type", "error"}, {"kind", "bad_request"}, {"msg", "freq, rate_sel or depth out of range"}};
     _rx->set(s);
     emit(status_json().dump());
     return {{"type", "ack"}, {"cmd", "set"}};
@@ -867,6 +873,7 @@ Options parse_args(int argc, char **argv) {
     else if (k == "--pid") o.pid = static_cast<uint16_t>(std::stoul(val(i), nullptr, 0));
     else if (k == "--freq") o.freq = std::stod(val(i));
     else if (k == "--rate") o.rate_sel = std::stoi(val(i));
+    else if (k == "--depth") o.depth = std::stoi(val(i));
     else if (k == "--no-usb3") o.usb3 = false;
     else if (k == "--no-auto-open") o.auto_open = false;
     else if (k == "--upstream-log") o.upstream_log = true;
@@ -874,7 +881,7 @@ Options parse_args(int argc, char **argv) {
       std::fprintf(g_diag,
         "usage: wsdr-webd [--bind ADDR] [--port N] [--web DIR] [--token HEX | --token-file FILE]\n"
         "                 [--allow-host HOST[:PORT]] [--allow-origin ORIGIN] [--pid 0xb812] [--freq HZ] [--rate 0..5]\n"
-        "                 [--no-usb3] [--no-auto-open] [--upstream-log]\n");
+        "                 [--depth 0..1024] [--no-usb3] [--no-auto-open] [--upstream-log]\n");
       std::exit(0);
     } else {
       std::fprintf(g_diag, "unknown option %s\n", k.c_str());
@@ -893,6 +900,10 @@ Options parse_args(int argc, char **argv) {
   }
   const char *env_root = std::getenv("WSDR_WEB_ROOT");
   if (env_root && *env_root) o.web_root = env_root;
+  if (o.depth < 0 || o.depth > 1024) {
+    std::fprintf(g_diag, "wsdr-webd: --depth must be 0..1024\n");
+    std::exit(2);
+  }
   return o;
 }
 
