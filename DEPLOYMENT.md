@@ -415,7 +415,8 @@ done
 **关于 CPU 优先级调整的边界**：上游 `raise_worker_priority()` 在 `Receiver::worker()` 中将 libusb 事件循环线程设为 `SCHED_FIFO 10`（且「只升不降」：若进程已由 `chrt -f N` 启动且 `N ≥ 10`，则保留不降级）。因此：
 
 - 仅调 `Nice=` 或提高 `LimitRTPRIO` **不会**提升流线程优先级——`nice` 对 RT 线程无效，而上游硬编码 10；`Nice=-10` 只作用于主/DSP/HTTP 线程。
-- 若怀疑 xHCI 中断延迟或 CPU 降频/深 C 状态有贡献，可做一次有明确判据的 A/B（不改变长期配置）：固定 `performance` 调频策略，并以 `chrt -f 20` 前台启动服务 30 s 后测 40 MS/s 的 `ship_max_us` 与 `drops`/`stale` 增量。若 `ship_max_us` 降至 ≤180 µs 且增量归零，才值得将 `chrt -f 20` 固化进 unit；若仍约 288–291 µs，则确认是 USB 3/xHCI 吞吐上限，无需再调优先级。
+- 若怀疑 xHCI 中断延迟或 CPU 降频/深 C 状态有贡献，可做一次有明确判据的 A/B（不改变长期配置）：固定 `performance` 调频策略，并以 `chrt -f 20` 前台启动服务 30 s 后测 40 MS/s 的 `ship_max_us` 与 `drops`/`stale` 增量。
+- **实测结果（R2WP）**：全部 4 个线程提至 `FF/20` 后约 29 s 内 `Δbanks=141565`、`Δdrops=38669 (21.5%)`、`Δstale=21547 (15.2%)`、`Δrestarts=5`、`ship_max_us=285→291 µs`，与 `FF/10` 基线（18.4–27.7%、287–291 µs）无实质差异。**CPU 实时优先级已排除**；再叠加 `performance` 调频后亦未改变 `ship_max_us` 量级，最终确认是 USB 3/xHCI 吞吐上限，无需再调优先级。注意该机 `xhci_hcd` 为单 MSI 向量（`0000:00:14.0`），全部 USB 3 中断集中在 CPU0，`intel_idle.max_cstate=9`；若需彻底排除深 C 状态才考虑 `intel_idle.max_cstate=1` 重启验证，但预期不改变结论。
 
 ---
 
