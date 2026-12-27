@@ -25,9 +25,12 @@
 #include <complex>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -64,6 +67,13 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 namespace {
+
+// Upstream wsdrcore/devourer write per-bank diagnostics directly to stderr
+// (stream88xx.cpp uses fprintf(stderr, ...)), bypassing Logger::set_level().
+// Under USB 3 link stress this floods journald with thousands of lines/s.
+// By default fd 2 is redirected to /dev/null and our own diagnostics go to a
+// dup'd descriptor (g_diag); --upstream-log restores the upstream output.
+std::FILE *g_diag = stderr;
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr size_t kBankBytes = 65536;   // 8192 LA words * 8 bytes
@@ -144,6 +154,7 @@ struct Options {
   int rate_sel = 1;
   bool usb3 = true;
   bool auto_open = true;
+  bool upstream_log = false;
 };
 
 // Enumerate Realtek adapters (including OEM aliases) with their bus/port path and link speed.
@@ -858,14 +869,15 @@ Options parse_args(int argc, char **argv) {
     else if (k == "--rate") o.rate_sel = std::stoi(val(i));
     else if (k == "--no-usb3") o.usb3 = false;
     else if (k == "--no-auto-open") o.auto_open = false;
+    else if (k == "--upstream-log") o.upstream_log = true;
     else if (k == "-h" || k == "--help") {
-      std::fprintf(stderr,
+      std::fprintf(g_diag,
         "usage: wsdr-webd [--bind ADDR] [--port N] [--web DIR] [--token HEX | --token-file FILE]\n"
         "                 [--allow-host HOST[:PORT]] [--allow-origin ORIGIN] [--pid 0xb812] [--freq HZ] [--rate 0..5]\n"
-        "                 [--no-usb3] [--no-auto-open]\n");
+        "                 [--no-usb3] [--no-auto-open] [--upstream-log]\n");
       std::exit(0);
     } else {
-      std::fprintf(stderr, "unknown option %s\n", k.c_str());
+      std::fprintf(g_diag, "unknown option %s\n", k.c_str());
       std::exit(2);
     }
   }
@@ -876,7 +888,7 @@ Options parse_args(int argc, char **argv) {
     while (!o.token.empty() && (o.token.back() == '\n' || o.token.back() == '\r')) o.token.pop_back();
   }
   if (o.token.size() < 16) {
-    std::fprintf(stderr, "wsdr-webd: a token of at least 16 characters is required (--token-file or WSDR_WEB_TOKEN)\n");
+    std::fprintf(g_diag, "wsdr-webd: a token of at least 16 characters is required (--token-file or WSDR_WEB_TOKEN)\n");
     std::exit(2);
   }
   const char *env_root = std::getenv("WSDR_WEB_ROOT");
@@ -889,6 +901,21 @@ Options parse_args(int argc, char **argv) {
 int main(int argc, char **argv) {
   try {
     const Options o = parse_args(argc, argv);
+
+    if (!o.upstream_log) {
+      int saved = ::dup(2);
+      if (saved >= 0) {
+        if (std::FILE *f = ::fdopen(saved, "w")) {
+          g_diag = f;
+          std::setvbuf(g_diag, nullptr, _IOLBF, 0);
+        } else {
+          ::close(saved);
+        }
+      }
+      int devnull = ::open("/dev/null", O_WRONLY);
+      if (devnull >= 0) { ::dup2(devnull, 2); ::close(devnull); }
+    }
+
     net::io_context io;
     Service srv(io, o);
 
@@ -896,7 +923,7 @@ int main(int argc, char **argv) {
       json c = {{"cmd", "open"}, {"pid", o.pid}, {"freq", o.freq},
                 {"rate_sel", o.rate_sel}, {"usb3", o.usb3}};
       srv.submit(std::move(c), [](const json &r) {
-        std::fprintf(stderr, "wsdr-webd: auto open: %s\n", r.dump().c_str());
+        std::fprintf(g_diag, "wsdr-webd: auto open: %s\n", r.dump().c_str());
       });
     }
 
@@ -908,11 +935,11 @@ int main(int argc, char **argv) {
     if (!ec) acc.bind(ep, ec);
     if (!ec) acc.listen(net::socket_base::max_listen_connections, ec);
     if (ec) {
-      std::fprintf(stderr, "wsdr-webd: listen %s:%u failed: %s\n", o.bind.c_str(), o.port, ec.message().c_str());
+      std::fprintf(g_diag, "wsdr-webd: listen %s:%u failed: %s\n", o.bind.c_str(), o.port, ec.message().c_str());
       return 1;
     }
-    std::fprintf(stderr, "wsdr-webd: listening on %s:%u (token configured, no IQ on disk)\n",
-                 o.bind.c_str(), o.port);
+    std::fprintf(g_diag, "wsdr-webd: listening on %s:%u (token configured, no IQ on disk, upstream log %s)\n",
+                 o.bind.c_str(), o.port, o.upstream_log ? "on" : "off; --upstream-log to enable");
 
     std::function<void()> accept_next;
     accept_next = [&] {
@@ -928,7 +955,7 @@ int main(int argc, char **argv) {
     io.run();
     return 0;
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "wsdr-webd: %s\n", e.what());
+    std::fprintf(g_diag, "wsdr-webd: %s\n", e.what());
     return 1;
   }
 }

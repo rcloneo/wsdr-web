@@ -5,7 +5,8 @@
 #   /opt/wsdr-webd/web/index.html
 #   /etc/wsdr-webd/token  (mode 0600, >= 32 hex chars)
 #   rtw88_8822bu blacklisted + adapter replugged (see deployment guide)
-# --rate 2 = 20 MS/s (safe default for 2 GB / weak xHCI); use --rate 1 for 40 MS/s on a strong port
+# --rate 3 = 10 MS/s (stable default for 2 GB / weak xHCI); --rate 2 = 20 MS/s, --rate 1 = 40 MS/s
+# Upstream per-bank stderr diagnostics are suppressed by default; add --upstream-log to debug USB issues.
 
 [Unit]
 Description=wifi-sdr authenticated web management service
@@ -21,8 +22,10 @@ ExecStart=/opt/wsdr-webd/bin/wsdr-webd \
   --bind 0.0.0.0 --port 8080 \
   --token-file /etc/wsdr-webd/token \
   --web /opt/wsdr-webd/web \
-  --pid 0xb812 --freq 5800e6 --rate 2
+  --pid 0xb812 --freq 5800e6 --rate 3
 AmbientCapabilities=CAP_SYS_NICE
+LogRateLimitIntervalSec=10s
+LogRateLimitBurst=30
 LimitRTPRIO=20
 MemoryMax=768M
 TasksMax=64

@@ -157,7 +157,7 @@ sudo systemctl enable --now wsdr-webd
 journalctl -u wsdr-webd -f
 ```
 
-启动日志应出现 `listening on 0.0.0.0:8080` 与 `auto open: {"type":"ack",...,"superspeed":true,...}`。
+启动日志应出现 `listening on 0.0.0.0:8080 ... upstream log off` 与 `auto open: {"type":"ack",...,"superspeed":true,...}`。上游 `wsdrcore` 的逐 bank 诊断日志默认静默（见第 10.2 节），排障时可临时加 `--upstream-log` 恢复。
 
 **关键参数**（均在 `wsdr-webd.service` 的 `ExecStart` 中）：
 
@@ -166,8 +166,9 @@ journalctl -u wsdr-webd -f
 | `--bind` / `--port` | `0.0.0.0:8080` | 建议仅监听内网地址，例如 `--bind 192.168.1.10` |
 | `--token-file` | — | 也可通过环境变量 `WSDR_WEB_TOKEN` 传入；**不要使用 `--token` 明文写在命令行**（`ps` 可见） |
 | `--pid` | `0xb812` | OEM 卡仍用 `0xb812`（别名表在 `wsdrcore` 内处理） |
-| `--freq` / `--rate` | `5800e6` / `1`（40 MS/s） | 2 GB 弱 xHCI 主机建议改 `--rate 2`（20 MS/s） |
+| `--freq` / `--rate` | `5800e6` / `3`（10 MS/s，见 `wsdr-webd.service`） | 2 GB 弱 xHCI 主机的稳定默认；端口质量好可试 `--rate 2`（20 MS/s），强后置口可 `--rate 1`（40 MS/s） |
 | `--no-usb3` | 关闭 | 仅当确认不需要 USB 3 时使用 |
+| `--upstream-log` | 关闭 | 恢复上游 `stream:` / `devourer [I]` 逐 bank 诊断输出，仅用于排障；默认静默以防 journald 刷屏 |
 | `--allow-host` / `--allow-origin` | 空（宽松） | 启用后限制 Host 与浏览器 Origin，用于防御 DNS rebinding / 跨站 WS |
 
 ---
@@ -249,10 +250,10 @@ sudo ufw allow from 192.168.1.0/24 to any port 443 proto tcp
 
 | 维度 | 数值 / 约束 |
 |---|---|
-| 宿主机内存 | 常驻约 30–60 MiB（4 MiB bank 池 + Beast/FFT）；`MemoryMax=768M` 留足 2 GB 宿主余量 |
+| 宿主机内存 | 常驻约 30–60 MiB（8 MiB / 128 槽 bank 池 + Beast/FFT）；`MemoryMax=768M` 留足 2 GB 宿主余量 |
 | 流线程开销 | 只做 `memcpy` 通知，无分配、无 FFT；符合 `receiver.h` 的 deadline 要求 |
 | 频谱推送 | 256 bin JSON 约 1.8 KB/行 × 4 Hz ≈ 7.2 KB/s/客户端；最多 8 个并发 WS 客户端，慢客户端丢弃最旧频谱行 |
-| USB 3 链路 | `--rate 1`（40 MS/s 连续）约 160–320 MB/s（取决于单/双路径 C2H）；弱 xHCI 端口建议 `--rate 2`（20 MS/s，约 80–160 MB/s） |
+| USB 3 链路 | `--rate 1`（40 MS/s 连续）约 160–320 MB/s（取决于单/双路径 C2H）；`--rate 2`（20 MS/s）约 80–160 MB/s；`--rate 3`（10 MS/s，弱 xHCI 稳定默认）约 40–80 MB/s |
 | 磁盘 I/O | **零 IQ 落盘**；仅 systemd journald 少量启动/错误日志 |
 | CPU | FFT 每 250 ms 处理约 4 个 bank 的 256 点抽样，负载可忽略；主要开销在 libusb 与内核 xHCI |
 | 频段与能力 | 仅接收 2.4/5 GHz；不解码 DJI/Walksnail 加密数字图传；本服务无发射与录制实现 |
@@ -291,13 +292,39 @@ find /opt/wsdr-webd /var/lib/wsdr-webd -type f -size +1M 2>/dev/null
 | `auto open` 报 `{"kind":"usb3","msg":"adapter not found"}` | 旧版 `wsdr-webd` 未解析 `bus`/`port` 即调用 `request_usb3()`，或启动时网卡尚未枚举 | 升级至 commit `6f2fe21` 及之后的产物；确认 `lsusb` 可见 `0bda:b812`，网卡就位后也可在 Web 页点「打开 / 重新打开适配器」 |
 | `open` 报 `permission` | `rtw88_8822bu` 仍占用设备，或权限不足 | 检查黑名单是否生效并重插网卡；非 root 运行时安装 `tools/70-wsdr.rules` |
 | `superspeed=false` | 端口/线缆无 USB 3 线路，或 xHCI 端口质量差 | 换主板后置 USB 3 口、换短线；同机不同端口实测差异显著 |
-| `status=11/SEGV` 反复重启、Web 频繁断开 | 旧版 `on_bank()` 在槽位池与 `_ready` 同时为空时对空 deque 调用 `front()`；40 MS/s 下 DSP 每 250 ms 才归还槽位，约 13 ms 即耗尽 64 槽 | 升级至包含槽位池修复的构建（128 槽 + DSP 即时回收 + 空池直接丢 bank）；并把默认速率降为 `--rate 2` |
-| `stream: ... skipped by the chip` / `stray bank ... part 3` | USB 3 链路或主机 xHCI 端口在 40 MS/s 下投送不及时 | 将 `--rate 1` 降为 `--rate 2`（20 MS/s）；换主板后置 USB 3 口与短线；若仍出现则属端口质量问题 |
-| `state=Error` / `restarts` 递增 | RX-DMA stall 或 USB 传输丢 bank | 换 xHCI 端口；降为 `--rate 2`（20 MS/s） |
+| `status=11/SEGV` 反复重启、Web 频繁断开 | 旧版 `on_bank()` 在槽位池与 `_ready` 同时为空时对空 deque 调用 `front()`；40 MS/s 下 DSP 每 250 ms 才归还槽位，约 13 ms 即耗尽 64 槽 | 升级至包含槽位池修复的构建（128 槽 + DSP 即时回收 + 空池直接丢 bank）；并按下列速率阶梯降速 |
+| `journalctl` 被 `stream: bank ... dropped` / `stray bank ...` 刷屏 | 上游 `stream88xx.cpp` 在链路丢 bank 时直接 `fprintf(stderr, ...)`，不受 `Logger::set_level()` 控制；每条坏 bank 都输出 | 升级至带 `--upstream-log` 开关的构建：默认将 fd 2 导向 `/dev/null`、自身日志保留在 `g_diag`，并设 `LogRateLimitIntervalSec=10s` / `LogRateLimitBurst=30`；排障时加 `--upstream-log` 临时恢复 |
+| `stream: ... skipped by the chip` / `stray bank ... part 3` / `framing: the trailer after 3 of 4 data parts` | USB 3 链路或主机 xHCI 端口投送不及时（芯片 RX-DMA 来不及启动 bank、bulk 包边界错位）；若 20 MS/s 仍每秒数百次丢弃，属端口/线缆/主机实时性瓶颈 | 按 `--rate 1`（40 MS/s）→ `--rate 2`（20 MS/s）→ `--rate 3`（10 MS/s）→ `--rate 4`（5 MS/s）逐级降速验证；换主板后置 USB 3 口与短屏蔽线，不经过 Hub/前置面板/转接头；核对 `chrt -fp $(pidof wsdr-webd)` 是否为 `SCHED_FIFO prio 10`、`cat /sys/module/usbcore/parameters/usbfs_memory_mb` 是否 ≥ 64、`lsusb -t` 是否为 `5000M` |
+| `state=Error` / `restarts` 递增 | RX-DMA stall 或 USB 传输丢 bank | 换 xHCI 端口；按上条降速，并用 `curl .../api/cmd -d '{"cmd":"status"}'` 观察 `drops`/`stale`/`rxdma_stalls` 是否停止增长 |
 | WS 连接 403 | ticket 过期（60 s）或已被消费 | 刷新页面重新登录取票；勿手工复用 ticket |
 | 反代后 Host/Origin 403 | Caddy/nginx 改写了 Host 或跨域名访问 | 追加 `--allow-host` / `--allow-origin`，或保持 Host 原值转发 |
 | 2.4 GHz 邻近链路丢包 | USB 3.0 高速传输辐射抬升 2.4 GHz 底噪（实测可达约 20 dB） | 优先监测 5.8 GHz；屏蔽短线、远离 2.4 GHz 天线 ≥0.5 m；必要时改用 USB 2 + 5 MS/s |
 | 页面无频谱但 `banks` 增长 | 浏览器未连上 WS 或选了 gapped 档位 | 检查 ticket 与连接状态；gapped 档位需 `allow_gapped` |
+
+### 10.3 日志降噪与 USB 链路诊断
+
+上游 `wsdrcore` 的流诊断直接写 `stderr`（`stream88xx.cpp` 的 `fprintf`），无法通过 `Logger::set_level()` 关闭。当前 `wsdr-webd` 默认将 fd 2 重定向到 `/dev/null`，仅保留自身 `wsdr-webd:` 日志；排障时可在 `ExecStart` 末尾追加 `--upstream-log` 临时恢复，并配合 journald 限速：
+
+```bash
+# 1. 查看自身日志与链路计数（正常应只有启动行，无 stream: 刷屏）
+journalctl -u wsdr-webd -n 30 --no-pager
+
+# 2. 查看实时状态中的 drops / stale / restarts / rxdma_stalls
+TOKEN=$(sudo cat /etc/wsdr-webd/token)
+watch -n 2 "curl -s -H 'Authorization: Bearer $TOKEN' -X POST \
+  http://127.0.0.1:8080/api/cmd -d '{\"cmd\":\"status\"}'"
+
+# 3. 核对实时调度优先级、usbfs 预算与 USB 3 链路速率
+chrt -fp $(pidof wsdr-webd)        # 期望 SCHED_FIFO priority 10
+cat /sys/module/usbcore/parameters/usbfs_memory_mb   # 期望 >= 64
+lsusb -t | grep -i '5000M'         # 期望 SuperSpeed 直连根 xHCI
+
+# 4. 若上游日志仍过多，可临时按速率限制 journald（systemd 单元已默认配置）
+# LogRateLimitIntervalSec=10s / LogRateLimitBurst=30
+```
+
+- **日志刷屏已被抑制 ≠ 链路已恢复**：`drops`/`restarts` 计数仍会从 `status` 暴露。若 10 MS/s 下仍持续增长，按 10.2 节更换后置 USB 3 口、短屏蔽线并核对实时权限（`AmbientCapabilities=CAP_SYS_NICE`、`LimitRTPRIO=20`）。
+- **Web 前端控制**：即使降速，浏览器仍可在「速率档位」中临时选择 20/40 MS/s 做对比测试；刷新页面后服务默认 `--rate` 会重新生效。
 
 ---
 
