@@ -394,6 +394,17 @@ done
 4. **物理链路**：仅用主板后置根 xHCI USB 3 口、短屏蔽线，不经 Hub/前置面板/转接头，拔除同控制器其他 USB 3 设备；`lsusb -t` 确认 `5000M`。
 5. **阶梯验证**：用 `--rate 2`（20 MS/s）复测 30 s；若 20 MS/s 仍持续增长，基本可判定为宿主机 xHCI/线缆瓶颈而非配置问题。40 MS/s 应在上述条件全部确认后再启用。
 
+**实机 A/B 结论（R2WP，RTL8822B，USB 3 直连根 xHCI，`depth=512`，流线程 `FF/10`）**：
+
+| 档位 | 观测窗口 | `Δbanks` | `Δdrops` | `Δstale` | `Δrestarts` | `ship_max_us` | 结论 |
+|---|---|---:|---:|---:|---:|---:|---|
+| 40 MS/s (`rate_sel=1`) | ~4 min | 831873 | 186980 (18.4%) | 111787 (12.3%) | 64 | 290.0 | 持续过载，`last_fault` 为 `trailer seq ... != ...: too many banks dropped` |
+| 20 MS/s (`rate_sel=2`) | ~13 s | 31973 | **0** | **0** | **0** | 294.0 | 完全干净 |
+
+注意 `ship_max_us` 是 **per-run 重置**（每次 stream run/restart 清零），因此 294.0 µs 来自当前 20 MS/s run 而非历史残留。这说明该宿主机单 bank 投送耗时固定约 290 µs，高于上游实测的 USB 3 引擎上限 180 µs 约 61%；20 MS/s 的 409.6 µs 周期尚有约 115 µs 余量故能稳定，而 40 MS/s 的 204.8 µs 周期无法容纳。
+
+处置顺序：先按上条 1/3/4 将 `usbfs_memory_mb` 升至 ≥64、确认实际 posted depth 为 512、排除 CPU 降频与线缆问题，再回测 40 MS/s 的 10 s 增量与 `ship_max_us`。若 `ship_max_us` 仍 ≥205 µs，则 40 MS/s 是该宿主机的**硬上限**；长期连续监听应将 `wsdr-webd.service` 固定为 `--rate 2 --depth 512`，40 MS/s 需更换 xHCI 控制器或宿主机（验收标准：实测 `ship_max_us ≤ 180 µs`）。
+
 ---
 
 ## 11. 安全与合规边界
