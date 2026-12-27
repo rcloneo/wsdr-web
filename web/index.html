@@ -126,7 +126,9 @@ function connect() {
             `state=${m.state}  chip=${m.chip || '-'}  USB3=${m.superspeed ? '是' : '否'}  mac=${m.mac || '-'}\n` +
             `freq=${(m.freq/1e6).toFixed(1)} MHz  fs=${(m.fs/1e6).toFixed(1)} MS/s  gain=${m.gain_db} dB  agc=${m.agc}\n` +
             `banks=${m.banks}  restarts=${m.restarts}  drops=${m.drops}  stale=${m.stale}  rxdma_stalls=${m.rxdma_stalls}  sweep=${m.sweeping}\n` +
-            (m.error ? 'error=' + m.error : '');
+            `depth=${m.depth}  ship_max_us=${m.ship_max_us !== undefined ? m.ship_max_us.toFixed(1) : '-'}  rxdma_pulses=${m.rxdma_pulses ?? '-'}  start_retries=${m.start_retries ?? '-'}\n` +
+            (m.error ? 'error=' + m.error + '\n' : '') +
+            (m.last_fault ? 'last_fault=' + m.last_fault : '');
           if (m.freq) $('freq').value = (m.freq/1e6).toFixed(0);
           if (m.rate_sel !== undefined) $('rate').value = m.rate_sel;
           if (m.gain_db !== undefined) $('gain').value = m.gain_db;

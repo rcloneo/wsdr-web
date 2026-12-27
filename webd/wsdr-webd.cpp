@@ -445,11 +445,16 @@ class Service {
     j["state"] = wsdr::rx_state_name(s.state);
     j["gave_up"] = wsdr::rx_gave_up_name(s.gave_up);
     j["error"] = esc(s.error);
+    j["last_fault"] = esc(s.last_fault);
     j["banks"] = s.banks;
     j["restarts"] = s.restarts;
     j["drops"] = s.drops;
     j["stale"] = s.stale;
     j["rxdma_stalls"] = s.rxdma_stalls;
+    j["rxdma_pulses"] = s.rxdma_pulses;
+    j["start_retries"] = s.start_retries;
+    j["ship_max_us"] = s.ship_max_us;
+    j["gapped"] = s.gapped;
     j["freq"] = r.freq;
     j["rate_sel"] = r.rate_sel;
     j["depth"] = r.depth;

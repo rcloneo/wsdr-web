@@ -354,6 +354,40 @@ ps -eLo pid,tid,cls,rtprio,ni,comm | grep -i wsdr-webd
 
 若三项均满足而 `drops` 仍持续增长，则瓶颈在主机 xHCI 端口或 CPU：换主板后置 USB 3 口与短屏蔽线，并排查同机 USB 3 设备争用；40 MS/s 连续流场景下不建议再叠加扫频（`sweeping=true` 每次换频带来约 21 ms 中断）。
 
+### 10.5 40 MS/s 下 `drops` / `stale` 计数判读与排障
+
+40 MS/s 时每个 bank 为 64 KiB（8192 个 IQ 样本），周期 **204.8 µs**，即 **4882.8 bank/s**。USB 3 下芯片侧约 180 µs 完成一个 bank 的 C2H 投送，只剩约 20 µs 余量（`guard_us=4`），因此这两个计数是 40 MS/s 最敏感的链路指标。上游 `receiver.h` / `stream88xx.cpp` 的定义与健康判据如下：
+
+| 字段 | 含义（自 `open` 累计，不随 stream restart 清零） | 40 MS/s 健康判据 |
+|---|---|---|
+| `banks` | 成功交付的 bank 数 | 持续线性增长，约 4880/s |
+| `drops` | `drop_late` 触发的 bank 丢弃：主机收集过晚、芯片 deadline/overrun、trailer seq 跳跃；对应 IQ 空洞 | 30 s 增量 ≈ 0；上游 60 s / 292794 bank 实测为 0 |
+| `stale` | 芯片在 ADC 完全覆盖 bank 之前就发出，含旧环形缓冲或描述符/哨兵；本服务 `on_bank()` 会丢弃该 bank，不进入频谱 | 30 s 增量 ≈ 0；上游 40 MS/s 实测 0/293k |
+| `restarts` | stream fault 重启次数；`error` 约 100 ms 后被首个干净 bank 清除，须看 `last_fault` | 0 |
+| `ship_max_us` | 当前 run 最慢 bank 的投送耗时 | ≤ 180 µs（USB 3 C2H 引擎上限） |
+| `rxdma_stalls` / `rxdma_pulses` | packet 超时且 C2H 请求仍 pending 的次数 / 芯片自愈脉冲次数 | 0 / 0 |
+
+**必须先测增量，不要把启动瞬态当成稳态故障**（`drops=6209, stale=2864, banks=21266` 对应约 5.6 s 的流时间，且含 `restarts=1` 的启动故障）：
+
+```bash
+TOKEN=$(sudo cat /etc/wsdr-webd/token)
+for i in 1 2; do
+  curl -s -H "Authorization: Bearer $TOKEN" -X POST http://127.0.0.1:8080/api/cmd \
+    -d '{"cmd":"status"}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print({k:d.get(k) for k in ("banks","drops","stale","restarts","rxdma_stalls","rxdma_pulses","last_fault","ship_max_us","depth","fs")})'
+  [ "$i" = 1 ] && sleep 10
+done
+```
+
+健康标准：10 s 内 `Δbanks ≈ 48800`，`Δdrops / (Δbanks + Δdrops) < 0.1%`，`Δstale / Δbanks < 0.1%`，`Δrestarts = 0`。
+
+若增量仍高，按下列顺序定位（不要直接降速了事）：
+
+1. **核对实际 posted URB 深度**：`status.depth` 显示的是**请求值**，不是实际提交数。若 `usbcore.usbfs_memory_mb=16` 且同机还有其他 USB 设备，`InOrderReader` 可能因 `NO_MEM` 退至最少 64 URB（仅 ~2.6 ms 缓冲，必然大量丢 bank）。执行 `echo 64 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb` 并在内核 cmdline 固化 `usbcore.usbfs_memory_mb=64`；临时加 `--upstream-log` 可看到 `receiver: usbfs memory ran short`。
+2. **读 `last_fault` 与 `ship_max_us`**（需升级至含诊断字段的构建）：`deadline` / `overrun` / `skipped by the chip` 表明主机或 xHCI 投送慢；`ship_max_us` 明显超过 180 µs 表明链路/端口受限。
+3. **主机实时性**：确认流线程 `FF/10`（主线程 `TS/-10` 属正常）；再排除 CPU 降频与深 C 状态导致的唤醒延迟，可测试 `cpupower frequency-set -g performance`、内核参数 `intel_idle.max_cstate=1 processor.max_cstate=1`，并避免同机高 I/O 负载。
+4. **物理链路**：仅用主板后置根 xHCI USB 3 口、短屏蔽线，不经 Hub/前置面板/转接头，拔除同控制器其他 USB 3 设备；`lsusb -t` 确认 `5000M`。
+5. **阶梯验证**：用 `--rate 2`（20 MS/s）复测 30 s；若 20 MS/s 仍持续增长，基本可判定为宿主机 xHCI/线缆瓶颈而非配置问题。40 MS/s 应在上述条件全部确认后再启用。
+
 ---
 
 ## 11. 安全与合规边界
