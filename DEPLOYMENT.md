@@ -406,7 +406,11 @@ done
 
 处置顺序：先按上条 1/3/4 将 `usbfs_memory_mb` 升至 ≥64、确认实际 posted depth 为 512、排除 CPU 降频与线缆问题，再回测 40 MS/s 的 10 s 增量与 `ship_max_us`。实测 `usbfs_memory_mb=64`、`depth=512`、`FF/10` 均已满足时 40 MS/s 仍稳定复现 18.4% `drops`、13.3% `stale`、`ship_max_us≈290 µs`，**最后一个软件变量已排除**，故该宿主机当前 USB 3 路径的 40 MS/s 属硬件上限；长期连续监听应将 `wsdr-webd.service` 固定为 `--rate 2 --depth 512`，40 MS/s 需更换 xHCI 控制器或宿主机（验收标准：实测 `ship_max_us ≤ 180 µs`）。
 
-**复测确认（从 20 MS/s 切回 40 MS/s）**：约 14.5 s 内 `Δbanks=70587`、`Δdrops=15910 (18.4%)`、`Δstale=9355 (13.3%)`、`ship_max_us=288–290 µs`，与首次 40 MS/s 测试完全一致，且 20 MS/s 期间为零丢数。由此可排除速率切换瞬态，确认是端口/链路的固定单 bank 投送耗时（约 290 µs ≈ 226 MB/s 有效吞吐，约为 USB 3 5 Gbps 理论上限的一半）所致。同机若有多个独立 xHCI 根控制器应逐一试端口；更换硬件时优先选 Intel/现代 xHCI 的 PCIe USB 3 控制器，避免使用 USB 3 Hub、前置面板或低端 ASMedia/VIA 控制器，验收时以 `ship_max_us ≤ 180 µs` 为准。
+**复测确认（从 20 MS/s 切回 40 MS/s）**：约 14.5 s 内 `Δbanks=70587`、`Δdrops=15910 (18.4%)`、`Δstale=9355 (13.3%)`、`ship_max_us=288–290 µs`，与首次 40 MS/s 测试完全一致，且 20 MS/s 期间为零丢数。由此可排除速率切换瞬态，确认是端口/链路的固定单 bank 投送耗时（约 290 µs ≈ 226 MB/s 有效吞吐，约为 USB 3 5 Gbps 理论上限的一半）所致。
+
+**换 USB 3 口后的最终验证**（`usbfs_memory_mb=64`、`depth=512`、`FF/10` 全部满足，服务重启后约 16.2 s）：`Δbanks=79238`、`Δdrops=30356 (27.7%)`、`Δstale=13257 (16.7%)`、`Δrestarts=40`，`ship_max_us=287–288 µs`，`last_fault` 出现 `framing: ... (the trailer after 2 of 4 data parts)` 与 `trailer seq ... != ...: too many banks dropped`。新端口反而更差，但单 bank 投送耗时仍锁定在 ~288 µs，说明瓶颈在宿主机 xHCI 控制器本身而非某个端口。**至此软件与端口层面的手段已穷尽，40 MS/s 判定为该宿主机的硬件上限**；本仓库 `wsdr-webd.service` 已固定为 `--rate 2 --depth 512`（20 MS/s 零丢数）。
+
+若业务必须 40 MS/s，需更换 xHCI 控制器或宿主机：优先 Intel/现代 xHCI 的 PCIe USB 3 控制器，避免使用 USB 3 Hub、前置面板或低端 ASMedia/VIA 控制器；新平台验收以连续 30 s `ship_max_us ≤ 180 µs`、`drops`/`stale`/`restarts` 为零为准，通过后再改回 `--rate 1`。
 
 ---
 

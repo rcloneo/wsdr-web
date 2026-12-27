@@ -5,8 +5,12 @@
 #   /opt/wsdr-webd/web/index.html
 #   /etc/wsdr-webd/token  (mode 0600, >= 32 hex chars)
 #   rtw88_8822bu blacklisted + adapter replugged (see deployment guide)
-# --rate 1 = 40 MS/s continuous (--depth 512 = 8 MiB posted URBs, upstream measured 0.003-0.14% drops at 40 MS/s)
-# Lower to --rate 2 (20 MS/s) or --rate 3 (10 MS/s) only if the host cannot sustain 40 MS/s.
+# --rate 2 = 20 MS/s continuous (--depth 512 = 8 MiB posted URBs).
+# Measured on this R2WP host (RTL8822B, USB 3, usbfs_memory_mb=64, FF/10 stream thread):
+#   20 MS/s: 0 drops / 0 stale / 0 restarts over 31973 banks (ship_max_us=294 us, period 409.6 us)
+#   40 MS/s: 18.4-27.7% drops, 13.3-16.7% stale, up to 40 restarts/16 s (ship_max_us=287-291 us > 204.8 us period)
+# 40 MS/s is a hardware limit of this host's xHCI/USB 3 path, not a configuration issue.
+# Only switch to --rate 1 after replacing the xHCI controller/host and verifying ship_max_us <= 180 us.
 # Upstream per-bank stderr diagnostics are suppressed by default; add --upstream-log to debug USB issues.
 
 [Unit]
@@ -23,7 +27,7 @@ ExecStart=/opt/wsdr-webd/bin/wsdr-webd \
   --bind 0.0.0.0 --port 8080 \
   --token-file /etc/wsdr-webd/token \
   --web /opt/wsdr-webd/web \
-  --pid 0xb812 --freq 5800e6 --rate 1 --depth 512
+  --pid 0xb812 --freq 5800e6 --rate 2 --depth 512
 CapabilityBoundingSet=CAP_SYS_NICE
 AmbientCapabilities=CAP_SYS_NICE
 Nice=-10
