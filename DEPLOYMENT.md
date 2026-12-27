@@ -405,6 +405,8 @@ done
 
 处置顺序：先按上条 1/3/4 将 `usbfs_memory_mb` 升至 ≥64、确认实际 posted depth 为 512、排除 CPU 降频与线缆问题，再回测 40 MS/s 的 10 s 增量与 `ship_max_us`。若 `ship_max_us` 仍 ≥205 µs，则 40 MS/s 是该宿主机的**硬上限**；长期连续监听应将 `wsdr-webd.service` 固定为 `--rate 2 --depth 512`，40 MS/s 需更换 xHCI 控制器或宿主机（验收标准：实测 `ship_max_us ≤ 180 µs`）。
 
+**复测确认（从 20 MS/s 切回 40 MS/s）**：约 14.5 s 内 `Δbanks=70587`、`Δdrops=15910 (18.4%)`、`Δstale=9355 (13.3%)`、`ship_max_us=288–290 µs`，与首次 40 MS/s 测试完全一致，且 20 MS/s 期间为零丢数。由此可排除速率切换瞬态，确认是端口/链路的固定单 bank 投送耗时（约 290 µs ≈ 226 MB/s 有效吞吐，约为 USB 3 5 Gbps 理论上限的一半）所致。同机若有多个独立 xHCI 根控制器应逐一试端口；更换硬件时优先选 Intel/现代 xHCI 的 PCIe USB 3 控制器，避免使用 USB 3 Hub、前置面板或低端 ASMedia/VIA 控制器，验收时以 `ship_max_us ≤ 180 µs` 为准。
+
 ---
 
 ## 11. 安全与合规边界
