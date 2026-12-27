@@ -297,6 +297,7 @@ find /opt/wsdr-webd /var/lib/wsdr-webd -type f -size +1M 2>/dev/null
 | `journalctl` 被 `stream: bank ... dropped` / `stray bank ...` 刷屏 | 上游 `stream88xx.cpp` 在链路丢 bank 时直接 `fprintf(stderr, ...)`，不受 `Logger::set_level()` 控制；每条坏 bank 都输出 | 升级至带 `--upstream-log` 开关的构建：默认将 fd 2 导向 `/dev/null`、自身日志保留在 `g_diag`，并设 `LogRateLimitIntervalSec=10s` / `LogRateLimitBurst=30`；排障时加 `--upstream-log` 临时恢复 |
 | `stream: ... skipped by the chip` / `stray bank ... part 3` / `framing: the trailer after 3 of 4 data parts` | USB 3 链路或主机 xHCI 端口投送不及时（芯片 RX-DMA 来不及启动 bank、bulk 包边界错位）；若 20 MS/s 仍每秒数百次丢弃，属端口/线缆/主机实时性瓶颈 | 按 `--rate 1`（40 MS/s）→ `--rate 2`（20 MS/s）→ `--rate 3`（10 MS/s）→ `--rate 4`（5 MS/s）逐级降速验证；换主板后置 USB 3 口与短屏蔽线，不经过 Hub/前置面板/转接头；核对线程级 `ps -eLo pid,tid,cls,rtprio,comm | grep wsdr-webd` 是否有 `FF/10` 的流线程、`cat /sys/module/usbcore/parameters/usbfs_memory_mb` 是否 ≥ 64、`lsusb -t` 是否为 `5000M` |
 | `state=Error` / `restarts` 递增 | RX-DMA stall 或 USB 传输丢 bank | 换 xHCI 端口；按上条降速，并用 `curl .../api/cmd -d '{"cmd":"status"}'` 观察 `drops`/`stale`/`rxdma_stalls` 是否停止增长 |
+| `state=lost` / `gave_up=adapter_lost` / `error=adapter lost: bulk-IN status 1` | 热插拔或换 USB 口时 `bulk-IN` 传输出错（`LIBUSB_TRANSFER_ERROR = 1`），随后芯片寄存器不可读，上游 `Receiver::worker()` 判定 `AdapterLost` 并终止 worker（不再自动恢复，线程表中 `FF/10` 流线程消失属预期） | 设备重新插稳后执行 `{"cmd":"open"}`（`do_open` 会重建 `Receiver`）或 `sudo systemctl restart wsdr-webd`；`dmesg -T \| tail -40` 核对是否发生电气断开/链路复位；换口操作应在停流或 `--rate 2` 下进行 |
 | WS 连接 403 | ticket 过期（60 s）或已被消费 | 刷新页面重新登录取票；勿手工复用 ticket |
 | 反代后 Host/Origin 403 | Caddy/nginx 改写了 Host 或跨域名访问 | 追加 `--allow-host` / `--allow-origin`，或保持 Host 原值转发 |
 | 2.4 GHz 邻近链路丢包 | USB 3.0 高速传输辐射抬升 2.4 GHz 底噪（实测可达约 20 dB） | 优先监测 5.8 GHz；屏蔽短线、远离 2.4 GHz 天线 ≥0.5 m；必要时改用 USB 2 + 5 MS/s |
@@ -403,7 +404,7 @@ done
 
 注意 `ship_max_us` 是 **per-run 重置**（每次 stream run/restart 清零），因此 294.0 µs 来自当前 20 MS/s run 而非历史残留。这说明该宿主机单 bank 投送耗时固定约 290 µs，高于上游实测的 USB 3 引擎上限 180 µs 约 61%；20 MS/s 的 409.6 µs 周期尚有约 115 µs 余量故能稳定，而 40 MS/s 的 204.8 µs 周期无法容纳。
 
-处置顺序：先按上条 1/3/4 将 `usbfs_memory_mb` 升至 ≥64、确认实际 posted depth 为 512、排除 CPU 降频与线缆问题，再回测 40 MS/s 的 10 s 增量与 `ship_max_us`。若 `ship_max_us` 仍 ≥205 µs，则 40 MS/s 是该宿主机的**硬上限**；长期连续监听应将 `wsdr-webd.service` 固定为 `--rate 2 --depth 512`，40 MS/s 需更换 xHCI 控制器或宿主机（验收标准：实测 `ship_max_us ≤ 180 µs`）。
+处置顺序：先按上条 1/3/4 将 `usbfs_memory_mb` 升至 ≥64、确认实际 posted depth 为 512、排除 CPU 降频与线缆问题，再回测 40 MS/s 的 10 s 增量与 `ship_max_us`。实测 `usbfs_memory_mb=64`、`depth=512`、`FF/10` 均已满足时 40 MS/s 仍稳定复现 18.4% `drops`、13.3% `stale`、`ship_max_us≈290 µs`，**最后一个软件变量已排除**，故该宿主机当前 USB 3 路径的 40 MS/s 属硬件上限；长期连续监听应将 `wsdr-webd.service` 固定为 `--rate 2 --depth 512`，40 MS/s 需更换 xHCI 控制器或宿主机（验收标准：实测 `ship_max_us ≤ 180 µs`）。
 
 **复测确认（从 20 MS/s 切回 40 MS/s）**：约 14.5 s 内 `Δbanks=70587`、`Δdrops=15910 (18.4%)`、`Δstale=9355 (13.3%)`、`ship_max_us=288–290 µs`，与首次 40 MS/s 测试完全一致，且 20 MS/s 期间为零丢数。由此可排除速率切换瞬态，确认是端口/链路的固定单 bank 投送耗时（约 290 µs ≈ 226 MB/s 有效吞吐，约为 USB 3 5 Gbps 理论上限的一半）所致。同机若有多个独立 xHCI 根控制器应逐一试端口；更换硬件时优先选 Intel/现代 xHCI 的 PCIe USB 3 控制器，避免使用 USB 3 Hub、前置面板或低端 ASMedia/VIA 控制器，验收时以 `ship_max_us ≤ 180 µs` 为准。
 
