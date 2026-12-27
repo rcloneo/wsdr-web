@@ -67,7 +67,7 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr size_t kBankBytes = 65536;   // 8192 LA words * 8 bytes
-constexpr size_t kPoolSlots = 64;      // 4 MiB preallocated, never grows on the stream thread
+constexpr size_t kPoolSlots = 128;     // 8 MiB preallocated, never grows on the stream thread
 constexpr int kFftN = 256;             // 256-point radix-2 FFT (same as upstream web/wsdr_web.cpp)
 
 std::string hex_random(size_t bytes) {
@@ -400,9 +400,11 @@ class Service {
       if (!_free.empty()) {
         slot = _free.front();
         _free.pop_front();
-      } else {
+      } else if (!_ready.empty()) {
         slot = _ready.front();
         _ready.pop_front();  // overwrite the oldest unprocessed bank
+      } else {
+        return;  // pool exhausted: drop this bank; never call front() on an empty deque
       }
       std::memcpy(slot->data.data(), b, n);
       slot->meta = m;
@@ -631,11 +633,18 @@ class Service {
     std::vector<float> acc(kFftN, 0.f);
     int n_banks = 0;
     double fs = 0, centre = 0;
+    auto last_emit = std::chrono::steady_clock::now();
     for (;;) {
       std::deque<BankSlot *> batch;
       {
         std::unique_lock l(_rm);
-        _rcv.wait_for(l, std::chrono::milliseconds(250), [this] { return _stop.load() || !_ready.empty(); });
+        // Return slots promptly: at 40 MS/s a bank arrives every ~0.2 ms, so blocking
+        // here for 250 ms would exhaust even a 128-slot pool and stall the stream thread.
+        _rcv.wait(l, [this] { return _stop.load() || !_ready.empty(); });
+        if (_ready.empty()) {
+          if (_stop) return;
+          continue;
+        }
         batch.swap(_ready);
       }
       // Process before returning slots to the free list: the stream thread may reuse them immediately.
@@ -659,15 +668,14 @@ class Service {
         std::lock_guard l(_rm);
         for (auto *b : batch) _free.push_back(b);
       }
-      if (n_banks > 0) {
+      const auto now = std::chrono::steady_clock::now();
+      if (n_banks > 0 && now - last_emit >= std::chrono::milliseconds(250)) {
         emit(make_spectrum(acc, n_banks, fs, centre));
         std::fill(acc.begin(), acc.end(), 0.f);
         n_banks = 0;
+        last_emit = now;
       }
       if (_stop) return;
-      // ~4 Hz cadence regardless of USB bank rate; interruptible on shutdown.
-      std::unique_lock l(_rm);
-      _rcv.wait_for(l, std::chrono::milliseconds(250), [this] { return _stop.load(); });
     }
   }
 

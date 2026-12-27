@@ -89,7 +89,7 @@ wsdr-webd.service
 2. 将子模块 URL 显式重写为 `https://github.com/snokvist/waybeam-sdr.git` 以适配仓库改名；
 3. 安装 `cmake g++ pkg-config libusb-1.0-0-dev libfftw3-dev libboost-dev nlohmann-json3-dev binutils-mipsel-linux-gnu xxd`；
 4. 把 `webd/` 注入 `wsdr-studio` 并追加 `add_subdirectory(webd)`；
-5. `cmake --build ... --target wsdr-webd`，打包二进制、前端、`LICENSE` 与 `.service` 为 `wsdr-webd-ubuntu24.04-x86_64.tar.gz`。
+5. `cmake --build ... --target wsdr-webd`，打包二进制、前端、`LICENSE` 与 `.service` 为 `wsdr-webd-ubuntu24.04-x86_64.tar.gz`。注意 `wsdr-studio` 所固定的 `wifi-sdr` 子模块提交不含 `LICENSE` 文件，工作流会回退下载 `waybeam-sdr/main/LICENSE`（GPL-2.0 正文），并在 `NOTICE.txt` 中记录三者的精确 pinned commit SHA 与源码获取地址，以满足 GPL-2.0 合规要求。
 
 ### 4.2 触发与下载
 
@@ -130,7 +130,7 @@ lsusb | grep 0bda:b812
 恢复普通 Wi-Fi 功能：`sudo rm /etc/modprobe.d/zz-wsdr-webd.conf && sudo modprobe rtw88_8822bu`。
 若宿主还需要这块卡做普通 Wi-Fi，请另配一张网卡；被接管为 SDR 后它不再是 `wlan*` 接口。
 
-> `wsdr-webd` 启动时自动调用 `wsdr::request_usb3()` 完成 USB 2 → USB 3 切换并等待最多约 8 秒重新枚举（与 `wsdr-studiod` 同一机制），无需手工执行 `wsdr_usbmode`。
+> `wsdr-webd` 启动时先通过 libusb 扫描匹配 `pid` 的网卡并解析具体 `(bus, port)`（等待设备枚举最多约 3 秒），再调用 `wsdr::request_usb3()` 完成 USB 2 → USB 3 切换并等待 SuperSpeed 重新枚举最多 8 秒（重枚举后 `bus`/`port` 可能变化，服务会自动更新），与 `wsdr-studiod` 的 `Engine::open_adapter()` 机制一致，无需手工执行 `wsdr_usbmode`。
 > 以 root 运行服务时可省略 `tools/70-wsdr.rules`；若改为非 root 运行，需安装该 udev 规则并 `sudo udevadm control --reload`。
 
 ### 5.3 2 GB 内存相关
@@ -288,8 +288,11 @@ find /opt/wsdr-webd /var/lib/wsdr-webd -type f -size +1M 2>/dev/null
 
 | 现象 | 根因 | 处置 |
 |---|---|---|
+| `auto open` 报 `{"kind":"usb3","msg":"adapter not found"}` | 旧版 `wsdr-webd` 未解析 `bus`/`port` 即调用 `request_usb3()`，或启动时网卡尚未枚举 | 升级至 commit `6f2fe21` 及之后的产物；确认 `lsusb` 可见 `0bda:b812`，网卡就位后也可在 Web 页点「打开 / 重新打开适配器」 |
 | `open` 报 `permission` | `rtw88_8822bu` 仍占用设备，或权限不足 | 检查黑名单是否生效并重插网卡；非 root 运行时安装 `tools/70-wsdr.rules` |
 | `superspeed=false` | 端口/线缆无 USB 3 线路，或 xHCI 端口质量差 | 换主板后置 USB 3 口、换短线；同机不同端口实测差异显著 |
+| `status=11/SEGV` 反复重启、Web 频繁断开 | 旧版 `on_bank()` 在槽位池与 `_ready` 同时为空时对空 deque 调用 `front()`；40 MS/s 下 DSP 每 250 ms 才归还槽位，约 13 ms 即耗尽 64 槽 | 升级至包含槽位池修复的构建（128 槽 + DSP 即时回收 + 空池直接丢 bank）；并把默认速率降为 `--rate 2` |
+| `stream: ... skipped by the chip` / `stray bank ... part 3` | USB 3 链路或主机 xHCI 端口在 40 MS/s 下投送不及时 | 将 `--rate 1` 降为 `--rate 2`（20 MS/s）；换主板后置 USB 3 口与短线；若仍出现则属端口质量问题 |
 | `state=Error` / `restarts` 递增 | RX-DMA stall 或 USB 传输丢 bank | 换 xHCI 端口；降为 `--rate 2`（20 MS/s） |
 | WS 连接 403 | ticket 过期（60 s）或已被消费 | 刷新页面重新登录取票；勿手工复用 ticket |
 | 反代后 Host/Origin 403 | Caddy/nginx 改写了 Host 或跨域名访问 | 追加 `--allow-host` / `--allow-origin`，或保持 Host 原值转发 |
